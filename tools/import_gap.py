@@ -132,7 +132,7 @@ def main():
     provided = table_symbols([
         # Relative to THIS script, not an absolute path.
         #
-        # These were hardcoded to /home/claude/sts2_nx/source/, which is where
+        # These were hardcoded to one checkout's source folder, which is where
         # the tree happened to live when the tool was written. Point it at a
         # checkout anywhere else and it silently reads nothing, reports every
         # covered symbol as missing, and the 27 false alarms look exactly like

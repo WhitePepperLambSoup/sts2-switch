@@ -23,7 +23,6 @@ import subprocess
 import sys
 from collections import defaultdict
 
-sys.path.insert(0, "/home/claude")
 from dexparse import Dex, descriptor_to_jni, ACC_STATIC, ACC_NATIVE
 
 # Classes whose Java side the wrapper has to stand in for. Everything else in
