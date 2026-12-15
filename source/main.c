@@ -38,7 +38,10 @@
 #include "gpu_arena.h"
 #include "astc_bake.h"
 #include "vk_validate.h"
+#include "clocks.h"
+#include "perf.h"
 #include "crash_handler.h"  // __libnx_exception_handler; no calls, see header
+#include "nullref.h"
 #include "fmod_shim.h"  // sts2_gdext_set_region
 #include "audio_sink.h"
 #include "patch.h"
@@ -642,6 +645,9 @@ static void poll_input(void) {
   void *cls = jni_activity_class();
   padUpdate(&pad);
   const u64 cur = padGetButtons(&pad);
+  // Stick directions are in here too (HidNpadButton_StickLLeft ...), past a dead
+  // zone, so a drifting stick does not count as "the player took the controller".
+  if (cur) nx_input_note_pad();
 
   // Buttons nx_pointer has claimed for the cursor are held low here, so one A
   // press does not both click and send a gamepad A. Masking the STATE rather
@@ -681,8 +687,6 @@ static void poll_input(void) {
   // built around hover -- tooltips, target highlighting, damage preview -- and
   // touch semantics have no hover at all. See nx_input.c.
   //
-  // The inherited dispatchTouchEvent block this replaces is preserved in git
-  // history; if a future game wants touch semantics, that is the shape.
   nx_input_update();
 }
 
@@ -707,6 +711,7 @@ static volatile int s_frames_done = 0; // step() iterations completed (watchdog)
 
 static u64 s_t_boot;
 static FILE *s_stats;
+static int s_stall_lines;
 
 static void stats_open(void) {
   char p[300];
@@ -721,11 +726,14 @@ static void stats_open(void) {
 }
 
 static void stats_mark(const char *what) {
+  debugFlush();   // the log keeps everything up to the last boot phase
   if (!s_stats) return;
   const u64 ms = armTicksToNs(armGetSystemTick() - s_t_boot) / 1000000ull;
   fprintf(s_stats, "%7llu ms  %s\n", (unsigned long long)ms, what);
   fflush(s_stats);
 }
+
+void sts2_stats_note(const char *what) { stats_mark(what); }
 
 static void game_thread_fn(void *arg) {
   (void)arg;
@@ -977,9 +985,10 @@ static void game_thread_fn(void *arg) {
   args[nargs++] = "--main-pack";
     args[nargs++] = pck_path;
   }
-#if DEBUG_LOG
-  args[nargs++] = "--verbose";
-#endif
+  // Not on by default any more. With it the engine reports every resource,
+  // shader and unsupported texture format, the last as a warning with a C# stack
+  // trace: 576 of those while one act's assets loaded.
+  if (config.engine_verbose) args[nargs++] = "--verbose";
   void *cmdline = jni_new_string_array(nargs, args);
 
   debugPrintf(">> GodotLib.setup...\n");
@@ -1022,6 +1031,7 @@ static void game_thread_fn(void *arg) {
 
     if (frames < 8) debugPrintf(">> step %d begin\n", frames + 1);
     const u64 t0 = armGetSystemTick();
+    perf_frame_begin();
     // Deferred JNI work, on the engine thread between frames.
     //
     // The dialog queue exists because showDialog/showInputDialog/
@@ -1148,10 +1158,8 @@ static void game_thread_fn(void *arg) {
     }
 
     if (frames == 8) {
-      // Report the GC suspension watch once boot is over. Zero means threads
-      // were always in a P/Invoke at collection time, which is the invariant
-      // this port's use of .NET depends on; non-zero means any later heap
-      // corruption is explained.
+      // How often a collection had to wait for running C# code during boot.
+      // See the GC suspension watch in nativeaot_shim.c.
       sts2_gc_watch_report();
       lock_trace_report();
       sts2_c11_report();
@@ -1169,7 +1177,6 @@ static void game_thread_fn(void *arg) {
                     (void *)fake_heap_start, (void *)fake_heap_end,
                     (unsigned long)((fake_heap_end - fake_heap_start) >> 20));
       }
-      if (!config.eager_log) debugSetEagerFlush(0);
     }
     // Present.
     //
@@ -1188,14 +1195,22 @@ static void game_thread_fn(void *arg) {
       nx_input_draw();   // cursor overlay, on top of the finished frame
       eglSwapBuffers(s_dpy, s_surf);
     }
-    const u64 step_ms = armTicksToNs(armGetSystemTick() - t0) / 1000000ull;
+    const u64 step_us = armTicksToNs(armGetSystemTick() - t0) / 1000ull;
+    const u64 step_ms = step_us / 1000;
+    char perf_line[320];
+    if (announced_pad && perf_frame_stat(step_us, perf_line, sizeof(perf_line)))
+      stats_mark(perf_line);
 
     if (step_ms > 50) { // stall (shader compile / load): burst the CPU
       calm_frames = 0;
       if (!boosted) { cpu_boost(1); boosted = 1; }
-      if (step_ms > 100 && announced_pad && s_stats && frames < 100000) {
-        fprintf(s_stats, "stall %4llu ms  frame %d\n", (unsigned long long)step_ms, frames);
-        fflush(s_stats); // we already dropped frames; one tiny write is noise
+      if (step_ms > 100 && s_stats && s_stall_lines < 4000) {
+        s_stall_lines++;
+        fprintf(s_stats, "%7llu ms  stall %4llu ms  frame %d: %s\n",
+                (unsigned long long)(armTicksToNs(armGetSystemTick() - s_t_boot) / 1000000ull),
+                (unsigned long long)step_ms, frames,
+                perf_frame_describe(perf_line, sizeof(perf_line)));
+        if (step_ms > 400) fflush(s_stats); // the frame is lost anyway
       }
     } else if (!config.boost && boosted && ++calm_frames > 600) { // ~10 s smooth -> stock clocks
       cpu_boost(0);
@@ -1205,7 +1220,7 @@ static void game_thread_fn(void *arg) {
     frames++;
     s_frames_done = frames;
     s_frames_done_public = frames;
-    sts2_gc_watch_poll();   // silent unless a GC hijack was attempted
+    sts2_gc_watch_poll();   // silent unless a collection had to wait
     if (frames == 1) stats_mark("step 1 (engine servers up)");
     if (frames == 4) stats_mark("step 4 (game scene running)");
     if (!announced_pad && frames >= 4) {
@@ -1221,6 +1236,12 @@ static void game_thread_fn(void *arg) {
   }
 
   debugPrintf(">> leaving step loop (running=%d quit=%d)\n", s_game_running, jni_quit_requested);
+  {
+    char note[96];
+    snprintf(note, sizeof(note), "left step loop after %d frames (running=%d quit=%d)",
+             frames, s_game_running, jni_quit_requested);
+    stats_mark(note);
+  }
   if (e_ondestroy) e_ondestroy(fake_env, cls);
   s_game_running = 0;
 }
@@ -1487,17 +1508,40 @@ int sts2_load_dotnet_module(void) {
   // PORT_NOTES.md). Self-disables like patch.c's so_patch if the bytes don't
   // match -- this offset is specific to the exact StS2.so build tested on
   // 2026-08-02 (sha1 76bfb42d...); any different .NET publish invalidates it.
+  //
+  // One candidate per known build, each checked against the whole shape of
+  // the function rather than its first word alone: `stp x29, x30, [sp,#-16]!`
+  // opens a large share of all functions, so a one-word check could hook an
+  // unrelated function in a different build and turn every call to it into an
+  // abort. RaiseFailFastException is exactly
+  //   stp x29,x30,[sp,#-16]! ; mov x29,sp ; bl PalCreateCrashDumpIfEnabled ; bl abort
+  // and four words of that shape at a guessed address are not a coincidence.
+  //
+  // The three diagnostic hooks further down were written for the launcher build
+  // only and check a single, very common prologue word (or call fixed addresses
+  // of that build). A rebuilt libsts2.so can match one by accident, so they run
+  // only when this block has identified that build.
+  int is_launcher_build = 0;
   {
-    const uintptr_t kRaiseFailFastVaddr = 0xb79f0c;
-    uint32_t *insn = (uint32_t *)((uintptr_t)dotnet_mod.load_base + kRaiseFailFastVaddr);
-    if (*insn == 0xa9bf7bfdu) { // stp x29, x30, [sp, #-16]! (RaiseFailFastException's prologue)
-      hook_arm64((uintptr_t)insn, (uintptr_t)sts2_raisefailfast_hook);
-      debugPrintf("[nativeaot] RaiseFailFastException hooked at StS2.so+0x%lx\n",
-                  (unsigned long)kRaiseFailFastVaddr);
-    } else {
-      debugPrintf("!! RaiseFailFastException: unexpected bytes 0x%08x at StS2.so+0x%lx, not hooking\n",
-                  *insn, (unsigned long)kRaiseFailFastVaddr);
+    static const uintptr_t kRaiseFailFastVaddrs[] = {
+      0xb79f0c,   // StS2.so from the Android launcher build (sha1 76bfb42d...)
+      0x3dc4280,  // libsts2.so built from Steam v0.115.0 (tools/armhost/so_addrs.sh)
+    };
+    int hooked = 0;
+    for (size_t i = 0; i < sizeof(kRaiseFailFastVaddrs) / sizeof(*kRaiseFailFastVaddrs) && !hooked; i++) {
+      const uintptr_t va = kRaiseFailFastVaddrs[i];
+      if (va + 16 > dotnet_mod.load_size) continue;
+      uint32_t *insn = (uint32_t *)((uintptr_t)dotnet_mod.load_base + va);
+      if (insn[0] == 0xa9bf7bfdu && insn[1] == 0x910003fdu &&
+          (insn[2] & 0xFC000000u) == 0x94000000u && (insn[3] & 0xFC000000u) == 0x94000000u) {
+        hook_arm64((uintptr_t)insn, (uintptr_t)sts2_raisefailfast_hook);
+        debugPrintf("[nativeaot] RaiseFailFastException hooked at StS2.so+0x%lx\n", (unsigned long)va);
+        hooked = 1;
+        is_launcher_build = i == 0;
+      }
     }
+    if (!hooked)
+      debugPrintf("!! RaiseFailFastException: no known address matches this libsts2.so, not hooking\n");
   }
 
   // DIAGNOSTIC (temporary): now that we know the RhFailFast at
@@ -1512,11 +1556,11 @@ int sts2_load_dotnet_module(void) {
   {
     const uintptr_t kLogUnhandledExcVaddr = 0x1103b20;
     uint32_t *insn = (uint32_t *)((uintptr_t)dotnet_mod.load_base + kLogUnhandledExcVaddr);
-    if (*insn == 0xa9b77bfdu) { // stp x29, x30, [sp, #-144]! (LogUnhandledException's prologue)
+    if (is_launcher_build && *insn == 0xa9b77bfdu) { // stp x29, x30, [sp, #-144]! (LogUnhandledException's prologue)
       hook_arm64((uintptr_t)insn, (uintptr_t)sts2_log_unhandled_exception_hook);
       debugPrintf("[nativeaot] LogUnhandledException hooked at StS2.so+0x%lx\n",
                   (unsigned long)kLogUnhandledExcVaddr);
-    } else {
+    } else if (is_launcher_build) {   // any other build has it elsewhere
       debugPrintf("!! LogUnhandledException: unexpected bytes 0x%08x at StS2.so+0x%lx, not hooking\n",
                   *insn, (unsigned long)kLogUnhandledExcVaddr);
     }
@@ -1537,7 +1581,7 @@ int sts2_load_dotnet_module(void) {
   {
     const uintptr_t kGCInitializeVaddr = 0xb44aa8;
     uint32_t *insn = (uint32_t *)((uintptr_t)dotnet_mod.load_base + kGCInitializeVaddr);
-    if (*insn == 0xa9bc7bfdu) { // stp x29, x30, [sp, #-64]! (GC_Initialize's prologue)
+    if (is_launcher_build && *insn == 0xa9bc7bfdu) { // stp x29, x30, [sp, #-64]! (GC_Initialize's prologue)
       hook_arm64((uintptr_t)insn, (uintptr_t)sts2_gc_initialize_hook);
       debugPrintf("[nativeaot] GC_Initialize hooked at StS2.so+0x%lx\n",
                   (unsigned long)kGCInitializeVaddr);
@@ -1569,7 +1613,7 @@ int sts2_load_dotnet_module(void) {
     const uintptr_t kGCHeapInitRealVaddr = 0xb6e7bc;
     uint64_t *slot = (uint64_t *)((uintptr_t)dotnet_mod.load_base + kGCHeapInitVtableSlotVaddr);
     uint64_t expected = (uint64_t)(uintptr_t)dotnet_mod.load_virtbase + kGCHeapInitRealVaddr;
-    if (*slot == expected) {
+    if (is_launcher_build && *slot == expected) {
       *slot = (uint64_t)(uintptr_t)sts2_gcheap_initialize_hook;
       debugPrintf("[nativeaot] WKS::GCHeap::Initialize vtable slot hooked (was StS2.so+0x%lx)\n",
                   (unsigned long)kGCHeapInitRealVaddr);
@@ -1599,6 +1643,18 @@ int sts2_load_dotnet_module(void) {
   // Sorted output would be nicer; it is left in table order because sorting
   // 340 entries here means allocating during boot, and the log is grep-able.
   sts2_dump_dotnet_dynsym();
+
+  // From here a null reference in C# is an exception, not a crash. The whole
+  // module rather than only __managedcode: storing a reference into a field of
+  // a null object faults inside the runtime's write-barrier helpers, which sit
+  // outside that range and which its handler recognises by address.
+  if (config.managed_nullref) {
+    const uintptr_t lo = (uintptr_t)dotnet_mod.load_virtbase;
+    sts2_nullref_enable(lo, lo + dotnet_mod.load_size);
+  }
+  debugPrintf("[nullref] C# null references become exceptions: %s\n",
+              config.managed_nullref ? "on" : "OFF (managed_nullref 0)");
+
   // The four nativeaot_shim hooks above are byte-pattern guarded and will
   // refuse to install on any payload other than the one their offsets were
   // derived from. That refusal is CORRECT and functionally harmless -- the
@@ -1678,6 +1734,8 @@ int main(void) {
     config.enable_vulkan = 0;
   }
   stats_open();
+  if (config.eager_log) debugSetEagerFlush(1);
+  clocks_init();   // before the modules are loaded: that is CPU work too
   check_data();
   mkdir(config.save_root, 0777);
   {
@@ -1954,6 +2012,17 @@ int main(void) {
       debugPrintf(">> GPU particle emission suppressed (gpu_particles 0); the\n"
                   ">> channel-loss mitigation. CPU particles unaffected.\n");
 
+    // Finished glyphs for the engine, and the small fonts that go with them
+    // (tools/make_glyphs.py). Without the files everything works as before, slower.
+    {
+      char path[640];
+      snprintf(path, sizeof(path), "%s/sts2.glyphs", config.data_root);
+      setenv("STS2_GLYPHS", path, 1);
+      snprintf(path, sizeof(path), "%s/sts2_fonts.pck", config.data_root);
+      setenv("STS2_FONTS_PCK", path, 1);
+      if (config.engine_verbose) setenv("STS2_TRACES", "1", 1);
+    }
+
     if (config.nvk_debug[0]) {
       setenv("NVK_DEBUG", config.nvk_debug, 1);
       debugPrintf("== NVK_DEBUG=%s (diagnostic; expect it to be slow) ==\n",
@@ -2225,11 +2294,14 @@ int main(void) {
 
   int last_frames = -1;
   int stall_ms = 0;
+  unsigned ticks = 0;
   int warned = 0;   // one 5 s warning per stall, not one per tick
   while (appletMainLoop() && s_game_running) {
     AppletFocusState fs = appletGetFocusState();
     const int was_focused = s_focused;
     s_focused = (fs == AppletFocusState_InFocus);
+    if (s_focused != was_focused || (++ticks % 64) == 0)   // ~1 s
+      clocks_tick(s_focused);
 
     // On a focus transition, silence the mixer and stop the motors. An
     // unpaused FMOD mixer across a sleep transition is the classic source of a
@@ -2361,7 +2433,14 @@ int main(void) {
   }
 
   s_game_running = 0;
-  threadWaitForExit(&s_game_thread);
+
+  // Bounded. The game has saved by now and the process is about to end; all that
+  // is left is the engine taking itself apart, and a thread it waits for in vain
+  // must not leave the player looking at a frozen picture.
+  if (R_FAILED(svcWaitSynchronizationSingle(s_game_thread.handle, 4000000000ULL))) {
+    debugPrintf("!! the engine did not finish shutting down in 4 s; ending anyway\n");
+    sts2_terminate("main() finished; engine shutdown was still running");
+  }
   threadClose(&s_game_thread);
 
   nx_input_shutdown();   // flush any queued pointer.cfg write
@@ -2373,7 +2452,12 @@ int main(void) {
     eglTerminate(s_dpy);
   }
 
-  extern void NX_NORETURN __libnx_exit(int rc);
-  __libnx_exit(0);
+  // Not __libnx_exit(0): that hands control back to hbloader, which unmaps
+  // this NRO while FMOD's, .NET's and the engine's worker threads are still
+  // alive. The first one to wake runs into unmapped code and the console
+  // shows "an error occurred" for what was an ordinary quit -- exactly how a
+  // startup quit looked on hardware (2026-12-15, report 01735692179: an
+  // Instruction Abort in hbloader on the `ret` after svcSleepThread).
+  sts2_terminate("main() finished (game quit or HOME closed the software)");
   return 0;
 }

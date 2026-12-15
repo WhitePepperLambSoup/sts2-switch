@@ -60,6 +60,7 @@ enum {
 
 typedef struct {
   int  pending;
+  int  frames;     // finished since the request
   int  type;
   int  max_len;
   char existing[KBD_TEXT_MAX];
@@ -74,6 +75,7 @@ typedef struct {
 
 static KbdRequest s_req;
 static KbdResult  s_res;
+static int        s_quiet;   // frames during which a new request is ignored
 static Mutex      s_lock;
 
 // ---------------------------------------------------------------------------
@@ -82,6 +84,14 @@ static Mutex      s_lock;
 
 void swkbd_request(const char *existing, int type, int max_len) {
   mutexLock(&s_lock);
+
+  // A tap on a text field asks twice: when the finger goes down, which opens the
+  // keyboard, and when it goes up, which the engine hears after the keyboard closed.
+  if (s_quiet > 0) {
+    kbLog("just closed, ignoring the request\n");
+    mutexUnlock(&s_lock);
+    return;
+  }
 
   if (s_req.pending) {
     kbLog("request already pending, ignoring\n");
@@ -94,14 +104,18 @@ void swkbd_request(const char *existing, int type, int max_len) {
   strncpy(s_req.existing, existing ? existing : "", sizeof(s_req.existing) - 1);
   s_req.existing[sizeof(s_req.existing) - 1] = '\0';
   s_req.pending = 1;
+  s_req.frames = 0;
 
   mutexUnlock(&s_lock);
   kbLog("queued: type %d, max %d, existing '%s'\n", type, max_len, s_req.existing);
 }
 
+// Opening the card library gives its search box the focus for a moment: the engine
+// asks for the keyboard and takes it back within the same frame. The main thread
+// must not get in between, so a request counts once two frames have ended with it.
 int swkbd_is_pending(void) {
   mutexLock(&s_lock);
-  int p = s_req.pending;
+  int p = s_req.pending && s_req.frames >= 2;
   mutexUnlock(&s_lock);
   return p;
 }
@@ -277,10 +291,13 @@ static void emit_key(int physical, uint32_t unicode) {
 
 void swkbd_deliver(void) {
   mutexLock(&s_lock);
+  if (s_req.pending) s_req.frames++;
+  if (s_quiet > 0) s_quiet--;
   if (!s_res.ready) { mutexUnlock(&s_lock); return; }
 
   KbdResult res = s_res;
   s_res.ready = 0;
+  s_quiet = 30;
   mutexUnlock(&s_lock);
 
   resolve_key_fns();

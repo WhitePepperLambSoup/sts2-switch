@@ -577,13 +577,17 @@ void __libnx_exception_handler(ThreadExceptionDump *ctx) {
   //
   // Fixing that would turn crashes like this one into an exception type and a
   // managed stack trace, which is a much better place to debug from.
+  //
+  // nullref.c does that now, before this handler is ever called. Arriving here
+  // anyway means it is switched off (config managed_nullref 0), the runtime had
+  // not registered its handler yet, or the runtime declined the fault -- the
+  // last two leave a [nullref] line just above.
   if (xd_is_managed(ctx->pc.x) && ctx->far.x < 0x1000) {
     debugPrintf("[xd] *** NULL DEREFERENCE IN MANAGED CODE ***\n"
                 "[xd]     faulting address 0x%lx -- see the instruction decode\n"
                 "[xd]     above for whether that is base+offset or a bad address\n"
-                "[xd]     This is a hard fault, not a NullReferenceException,\n"
-                "[xd]     because sigaction is stubbed (libc_shim.c) so the\n"
-                "[xd]     runtime's SIGSEGV handler was never installed.\n",
+                "[xd]     nullref.c normally turns this into an exception;\n"
+                "[xd]     look for a [nullref] line above for why it did not.\n",
                 (unsigned long)ctx->far.x);
 
     void *h = sts2_recorded_signal_handler(11);   // SIGSEGV
@@ -611,10 +615,6 @@ void __libnx_exception_handler(ThreadExceptionDump *ctx) {
                     "[xd]        is still wrong; check the struct sigaction layout\n"
                     "[xd]        in libc_shim.c against this payload's libc.\n");
 
-      debugPrintf("[xd]     Nothing delivers to it. Doing so would need a\n"
-                  "[xd]     synthesised siginfo_t + ucontext_t and a way to\n"
-                  "[xd]     resume with the registers the handler rewrote --\n"
-                  "[xd]     see docs/RUN_06.md.\n");
     } else {
       debugPrintf("[xd]     No SIGSEGV handler was registered.\n");
     }

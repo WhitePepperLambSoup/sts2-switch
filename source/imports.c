@@ -38,6 +38,7 @@
 #include <GLES3/gl32.h>
 
 #include "lock_trace.h"
+#include "perf.h"
 #include "config.h"
 #include "so_util.h"
 #include "error.h"       // fatal_error (sts2_assert2)
@@ -121,7 +122,56 @@ int __android_log_print(int prio, const char *tag, const char *fmt, ...) {
 // errno
 // ---------------------------------------------------------------------------
 
-static int *__errno_fake(void) { return &errno; }
+// Translated IN PLACE, for the loaded modules.
+//
+// They compare errno with bionic's numbers, and above 34 the two libcs share
+// nothing. .NET decides what to do next from exactly those values: File.Copy
+// falls back to a plain copy on ENOSYS, File.Move falls back from link() on
+// ENOSYS or ENOTSUP, Directory.Delete recurses on ENOTEMPTY. Given newlib's 88,
+// 134 and 90 each of them gave up with "unknown error" instead.
+//
+// Called before every errno read, possibly several times for one failure, so a
+// second pass must change nothing. That holds because no number on the right is
+// also one on the left. ENOTSOCK, EDESTADDRREQ and EMSGSIZE (108..110) would
+// break it and are socket errors, so they are left out.
+static int *__errno_fake(void) {
+  int *e = &errno;
+  switch (*e) {
+    case 45:  *e = 35;  break;  // EDEADLK
+    case 46:  *e = 37;  break;  // ENOLCK
+    case 88:  *e = 38;  break;  // ENOSYS
+    case 90:  *e = 39;  break;  // ENOTEMPTY
+    case 91:  *e = 36;  break;  // ENAMETOOLONG
+    case 92:  *e = 40;  break;  // ELOOP
+    case 116: *e = 110; break;  // ETIMEDOUT
+    case 134: *e = 95;  break;  // ENOTSUP
+    case 138: *e = 74;  break;  // EBADMSG
+    case 139: *e = 75;  break;  // EOVERFLOW
+    case 140: *e = 125; break;  // ECANCELED
+    default:  break;
+  }
+  return e;
+}
+
+// And back, so that an error message names the error that happened: the modules
+// hand strerror the number they were given above.
+static int from_bionic_errno(int e) {
+  switch (e) {
+    case 35:  return 45;
+    case 36:  return 91;
+    case 37:  return 46;
+    case 38:  return 88;
+    case 39:  return 90;
+    case 40:  return 92;
+    case 74:  return 138;
+    case 75:  return 139;
+    case 95:  return 134;
+    case 110: return 116;
+    case 125: return 140;
+    default:  return e;
+  }
+}
+static char *strerror_fake(int e) { return strerror(from_bionic_errno(e)); }
 
 // ---------------------------------------------------------------------------
 // pthread: bionic's opaque types are zero-inited inline, so lazily back them
@@ -1007,7 +1057,7 @@ static int sched_yield_fake(void) {
 }
 
 static int strerror_r_fake(int err, char *buf, size_t len) {
-  snprintf(buf, len, "%s", strerror(err));
+  snprintf(buf, len, "%s", strerror_fake(err));
   return 0;
 }
 
@@ -1258,6 +1308,15 @@ static int fstat_fake(int fd, void *st) {
     return 0;
   }
 
+  // Synthetic as well (libc_shim.c), for the same reason.
+  if (sts2_is_pipe_fd(fd)) {
+    memset(&in, 0, sizeof(in));
+    in.st_mode = S_IFIFO | 0600;
+    in.st_nlink = 1;
+    fill_bionic_stat(&in, st);
+    return 0;
+  }
+
   if (fstat(fd, &in) != 0) return -1;
   fill_bionic_stat(&in, st);
   return 0;
@@ -1267,6 +1326,7 @@ static int lstat_fake(const char *path, void *st) {
   char sb[640];
   path = sandbox_path(path, sb, sizeof(sb));
   if (stat(path, &in) != 0) return -1; // no symlinks on fatfs: lstat == stat
+  if (!in.st_ino) in.st_ino = sts2_path_ino(path);
   fill_bionic_stat(&in, st);
   return 0;
 }
@@ -1282,21 +1342,45 @@ static off_t lseek64_fake(int fd, off_t off, int whence) { return lseek_fake(fd,
 // devkitA64 newlib has no real pread; emulate with save/seek/read/restore
 // (not atomic against a concurrent seek on the same fd from another thread,
 // same caveat reference/nativeaot-celeste64/crypto_stubs.c calls out).
+//
+// One lock per descriptor (hashed), because these three steps are one operation
+// to the caller: two threads reading one FileStream's handle would otherwise
+// read from each other's offset and get the wrong bytes without any error.
+#define POS_LOCKS 16
+static Mutex s_pos_locks[POS_LOCKS];  // zero-initialised == unlocked (libnx)
+
 static ssize_t pread_fake(int fd, void *buf, size_t count, off_t offset) {
+  if (sts2_is_urandom_fd(fd)) return read_fake(fd, buf, count);
+  if (sts2_is_pipe_fd(fd)) { errno = ESPIPE; return -1; }
+  Mutex *m = &s_pos_locks[(unsigned)fd % POS_LOCKS];
+  ssize_t got = -1;
+  const uint64_t t = perf_begin();
+  mutexLock(m);
   off_t saved = lseek(fd, 0, SEEK_CUR);
-  if (saved == (off_t)-1) return -1;
-  if (lseek(fd, offset, SEEK_SET) == (off_t)-1) return -1;
-  ssize_t got = read(fd, buf, count);
-  lseek(fd, saved, SEEK_SET);
+  if (saved != (off_t)-1 && lseek(fd, offset, SEEK_SET) != (off_t)-1) {
+    got = read(fd, buf, count);
+    const int err = errno;
+    lseek(fd, saved, SEEK_SET);
+    errno = err;
+  }
+  mutexUnlock(m);
+  perf_end(PERF_READ, t, got > 0 ? (size_t)got : 0);
   return got;
 }
 // same save/seek/write/restore pattern as pread_fake, for the write side.
 static ssize_t pwrite_fake(int fd, const void *buf, size_t count, off_t offset) {
+  if (sts2_is_pipe_fd(fd)) { errno = ESPIPE; return -1; }
+  Mutex *m = &s_pos_locks[(unsigned)fd % POS_LOCKS];
+  ssize_t wrote = -1;
+  mutexLock(m);
   off_t saved = lseek(fd, 0, SEEK_CUR);
-  if (saved == (off_t)-1) return -1;
-  if (lseek(fd, offset, SEEK_SET) == (off_t)-1) return -1;
-  ssize_t wrote = write(fd, buf, count);
-  lseek(fd, saved, SEEK_SET);
+  if (saved != (off_t)-1 && lseek(fd, offset, SEEK_SET) != (off_t)-1) {
+    wrote = write(fd, buf, count);
+    const int err = errno;
+    lseek(fd, saved, SEEK_SET);
+    errno = err;
+  }
+  mutexUnlock(m);
   return wrote;
 }
 // fadvise/fallocate are pure performance hints on real Linux (readahead,
@@ -1631,7 +1715,7 @@ static const DynLibFunction dynlib_functions[] = {
   { "strcoll", (uintptr_t)&strcoll },
   { "strcoll_l", (uintptr_t)&strcoll_l_fake },
   { "strdup", (uintptr_t)&strdup },
-  { "strerror", (uintptr_t)&strerror },
+  { "strerror", (uintptr_t)&strerror_fake },
   { "strerror_r", (uintptr_t)&strerror_r_fake },
   { "strftime", (uintptr_t)&strftime },
   { "strftime_l", (uintptr_t)&strftime_l_fake },
@@ -1776,7 +1860,7 @@ static const DynLibFunction dynlib_functions[] = {
   { "setbuf", (uintptr_t)&setbuf_fake },
   { "rewind", (uintptr_t)&rewind_fake },
   { "fileno", (uintptr_t)&fileno_fake },
-  { "fcntl", (uintptr_t)&fcntl },
+  { "fcntl", (uintptr_t)&fcntl_fake },
   { "fsync", (uintptr_t)&fsync },
   { "fstat", (uintptr_t)&fstat_fake },
   { "stat", (uintptr_t)&stat_fake },
@@ -1823,7 +1907,7 @@ static const DynLibFunction dynlib_functions[] = {
   { "mkstemp", (uintptr_t)&mkstemp_fake },
   { "pathconf", (uintptr_t)&pathconf_fake },
   { "isatty", (uintptr_t)&isatty_fake },
-  { "ioctl", (uintptr_t)&ret0 },
+  { "ioctl", (uintptr_t)&ioctl_fake },  // NOT ret0: "success" made File.Copy write empty files
   { "poll", (uintptr_t)&ret0 },
   { "select", (uintptr_t)&proc_enosys },
   { "sendfile", (uintptr_t)&proc_enosys },
@@ -2072,7 +2156,7 @@ static const DynLibFunction dynlib_functions[] = {
   { "execv", (uintptr_t)&execv },
   { "flock", (uintptr_t)&flock },
   { "prctl", (uintptr_t)&prctl },
-  { "pipe2", (uintptr_t)&pipe2 },
+  { "pipe2", (uintptr_t)&sts2_pipe2 },
   { "geteuid", (uintptr_t)&geteuid },
   { "getpwuid_r", (uintptr_t)&getpwuid_r },
   { "getrusage", (uintptr_t)&getrusage },

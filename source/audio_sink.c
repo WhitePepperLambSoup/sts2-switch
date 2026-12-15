@@ -26,6 +26,7 @@
 
 typedef struct {
   int      active;
+  int      closing;        // no more blocking writes; see audio_sink_client_unblock
   char     name[24];
   int16_t *data;           // RING_FRAMES * SINK_CHANNELS
   int      head, tail;     // frame indices
@@ -205,6 +206,7 @@ int audio_sink_client_open(const char *name) {
 
   c->head = c->tail = 0;
   c->underruns = 0;
+  c->closing = 0;
   mutexInit(&c->lock);
   condvarInit(&c->space);
   strncpy(c->name, name ? name : "?", sizeof(c->name) - 1);
@@ -228,6 +230,22 @@ int audio_sink_client_open(const char *name) {
   return id;
 }
 
+// Releases a producer blocked in audio_sink_client_write, for good.
+//
+// A paused sink plays silence and consumes nothing, so a producer that fills the
+// ring then waits for as long as the pause lasts. Whoever wants to join that
+// producer has to get it out first: FMOD shuts down by requestStop (which pauses
+// the sink) followed by close (which joins the producer), and that order waited
+// forever -- the game froze on its last frame when quitting.
+void audio_sink_client_unblock(int client) {
+  if (client < 0 || client >= SINK_MAX_CLIENTS) return;
+  Client *c = &s_clients[client];
+  mutexLock(&c->lock);          // held, or the wake can fall between test and wait
+  c->closing = 1;
+  condvarWakeAll(&c->space);
+  mutexUnlock(&c->lock);
+}
+
 void audio_sink_client_close(int client) {
   if (client < 0 || client >= SINK_MAX_CLIENTS) return;
 
@@ -235,9 +253,9 @@ void audio_sink_client_close(int client) {
   Client *c = &s_clients[client];
   if (!c->active) { mutexUnlock(&s_clients_lock); return; }
 
+  audio_sink_client_unblock(client);   // release anyone blocked in a write
   c->active = 0;
   s_client_count--;
-  condvarWakeAll(&c->space);   // release anyone blocked in a write
   int last = (s_client_count == 0);
   int64_t under = c->underruns;
   mutexUnlock(&s_clients_lock);
@@ -262,10 +280,10 @@ static int write_frames(Client *c, const int16_t *src, int count,
     mutexLock(&c->lock);
 
     if (blocking) {
-      while (ring_free(c) == 0 && c->active && s_running)
+      while (ring_free(c) == 0 && c->active && !c->closing && s_running)
         condvarWait(&c->space, &c->lock);
     }
-    if (!c->active || !s_running) { mutexUnlock(&c->lock); break; }
+    if (!c->active || c->closing || !s_running) { mutexUnlock(&c->lock); break; }
 
     int space = ring_free(c);
     if (space == 0) { mutexUnlock(&c->lock); break; }   // non-blocking, ring full

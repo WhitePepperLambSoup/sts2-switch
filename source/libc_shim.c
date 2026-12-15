@@ -15,12 +15,15 @@
 #include <unistd.h>
 #include <malloc.h>
 #include <time.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <switch.h>
 
 #include "config.h"
 #include "libc_shim.h"
 #include "util.h"
+#include "pack_io.h"
+#include "perf.h"
 
 // fortify (_chk): ignore the object-size argument
 void *__memcpy_chk_fake(void *dst, const void *src, size_t n, size_t dstlen) {
@@ -41,8 +44,17 @@ int __vsnprintf_chk_fake(char *s, size_t maxlen, int flag, size_t slen, const ch
 int __vsprintf_chk_fake(char *s, int flag, size_t slen, const char *fmt, va_list va) {
   (void)flag; (void)slen; return vsprintf(s, fmt, va);
 }
+// read_fake, NOT read().
+//
+// clang turns any read() whose buffer size it can see into __read_chk, so a
+// fortified variant is a second door into the same function and has to lead to
+// the same place. This one went straight to newlib, which knows nothing of
+// URANDOM_FD: .NET opened /dev/urandom successfully, its first read failed, and
+// Guid.NewGuid() threw CryptographicException. On v0.115.0 that killed
+// Rng..cctor and with it the whole game start (hardware run 5, 2026-12-15).
+// tools/check_fortify_bypass.py looks for any other variant that skips its shim.
 ssize_t __read_chk_fake(int fd, void *buf, size_t count, size_t buflen) {
-  (void)buflen; return read(fd, buf, count);
+  (void)buflen; return read_fake(fd, buf, count);
 }
 
 static int gettid_fake(void) {
@@ -414,7 +426,16 @@ struct bionic_sigaction {
 static int s_sig_flags[SIG_SLOTS];
 
 int sigaction_fake(int sig, const void *act, void *oldact) {
-  (void)oldact;
+  // The previous handler, or an explicit "none". Leaving the caller's buffer
+  // alone handed back whatever its stack held.
+  if (oldact) {
+    struct bionic_sigaction *o = oldact;
+    memset(o, 0, sizeof(*o));
+    if (sig > 0 && sig < SIG_SLOTS) {
+      o->sa_flags = s_sig_flags[sig];
+      o->sa_handler_or_sigaction = s_sig_handlers[sig];
+    }
+  }
   if (act && sig > 0 && sig < SIG_SLOTS) {
     const struct bionic_sigaction *sa = act;
     void *h = sa->sa_handler_or_sigaction;
@@ -480,6 +501,26 @@ struct bionic_stat {
   uint32_t __unused4, __unused5;
 };
 
+// A stable fake inode number.
+//
+// libnx reports st_ino == 0 for everything, and "same device and same inode" is
+// how both .NET (File.Move without overwrite) and Godot (DirAccess
+// is_equivalent) decide that two paths are one file. With 0 == 0, moving A onto
+// an existing B was taken for a rename of A onto itself, and silently replaced
+// B instead of failing. FAT is case-insensitive, so the hash is too.
+uint64_t sts2_path_ino(const char *path) {
+  uint64_t h = 14695981039346656037ull;
+  size_t n = path ? strlen(path) : 0;
+  while (n > 1 && path[n - 1] == '/') n--;
+  for (size_t i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)path[i];
+    if (c == '/' && i + 1 < n && path[i + 1] == '/') continue;
+    if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + 32);
+    h = (h ^ c) * 1099511628211ull;
+  }
+  return h ? h : 1;
+}
+
 int stat_fake(const char *path, void *st) {
   struct stat in;
   char sb[640];
@@ -493,7 +534,7 @@ int stat_fake(const char *path, void *st) {
   if (rc != 0) return -1;
   struct bionic_stat *out = st;
   memset(out, 0, sizeof(*out));
-  out->st_dev = in.st_dev; out->st_ino = in.st_ino;
+  out->st_dev = in.st_dev; out->st_ino = in.st_ino ? in.st_ino : sts2_path_ino(p);
   out->st_mode = in.st_mode; out->st_nlink = in.st_nlink;
   out->st_uid = in.st_uid; out->st_gid = in.st_gid;
   out->st_rdev = in.st_rdev; out->st_size = in.st_size;
@@ -649,7 +690,11 @@ size_t fwrite_fake(const void *ptr, size_t size, size_t n, FILE *f) {
     mirror_fake_write(fake_file_index(f), ptr, size * n);
     return n;
   }
-  return fwrite(ptr, size, n, f);
+  if (pack_is(f)) return 0;
+  const uint64_t t = perf_begin();
+  const size_t put = fwrite(ptr, size, n, f);
+  perf_end(PERF_WRITE, t, put * size);
+  return put;
 }
 
 // NULL-safe: the engine fread()s into a malloc'd buffer without checking the
@@ -661,7 +706,11 @@ size_t fread_fake(void *ptr, size_t size, size_t n, FILE *f) {
     return n;
   }
   if (is_fake_file(f)) return 0;
-  return fread(ptr, size, n, f);
+  if (pack_is(f)) return size ? pack_read(f, ptr, size * n) / size : 0;
+  const uint64_t t = perf_begin();
+  const size_t got = fread(ptr, size, n, f);
+  perf_end(PERF_READ, t, got * size);
+  return got;
 }
 
 int fputc_fake(int c, FILE *f) {
@@ -682,18 +731,21 @@ int fputc_fake(int c, FILE *f) {
     }
     return c;
   }
+  if (pack_is(f)) return -1;
   return fputc(c, f);
 }
 int fflush_fake(FILE *f) {
-  if (!f || is_fake_file(f) || is_urandom_file(f)) return 0;
+  if (!f || is_fake_file(f) || is_urandom_file(f) || pack_is(f)) return 0;
   return fflush(f);
 }
 int fclose_fake(FILE *f) {
   if (!f || is_fake_file(f) || is_urandom_file(f)) return 0;
+  if (pack_is(f)) return pack_close(f);
   return fclose(f);
 }
 int ferror_fake(FILE *f) {
   if (!f || is_fake_file(f) || is_urandom_file(f)) return 0;
+  if (pack_is(f)) return pack_error(f);
   return ferror(f);
 }
 int fprintf_fake(FILE *f, const char *fmt, ...) {
@@ -722,6 +774,7 @@ int vfprintf_fake(FILE *f, const char *fmt, va_list va) {
 int fseek_fake(FILE *f, long off, int whence) {
   if (!f || is_fake_file(f)) return -1;
   if (is_urandom_file(f)) return 0;
+  if (pack_is(f)) return pack_seek(f, off, whence);
   return fseek(f, off, whence);
 }
 int putchar_fake(int c) { return c; }
@@ -738,6 +791,14 @@ int is_fake_std_file(const void *f) { return is_fake_file(f); }
 
 char *fgets_fake(char *s, int n, FILE *f) {
   if (!f || !s || is_fake_file(f) || is_urandom_file(f)) return NULL;
+  if (pack_is(f)) {
+    int i = 0;
+    while (i < n - 1 && pack_read(f, s + i, 1) == 1)
+      if (s[i++] == '\n') break;
+    if (i == 0) return NULL;
+    s[i] = 0;
+    return s;
+  }
   return fgets(s, n, f);
 }
 int getc_fake(FILE *f) {
@@ -747,22 +808,29 @@ int getc_fake(FILE *f) {
     return b;
   }
   if (!f || is_fake_file(f)) return -1; // EOF
+  if (pack_is(f)) {
+    uint8_t b;
+    return pack_read(f, &b, 1) == 1 ? b : -1;
+  }
   return getc(f);
 }
 int ungetc_fake(int c, FILE *f) {
   if (!f || is_fake_file(f) || is_urandom_file(f)) return -1;
+  if (pack_is(f)) return c >= 0 && pack_seek(f, -1, SEEK_CUR) == 0 ? c : -1;
   return ungetc(c, f);
 }
 void setbuf_fake(FILE *f, char *buf) {
-  if (f && !is_fake_file(f) && !is_urandom_file(f)) setbuf(f, buf);
+  if (f && !is_fake_file(f) && !is_urandom_file(f) && !pack_is(f)) setbuf(f, buf);
 }
 void rewind_fake(FILE *f) {
+  if (pack_is(f)) { pack_seek(f, 0, SEEK_SET); return; }
   if (f && !is_fake_file(f) && !is_urandom_file(f)) rewind(f);
 }
 // bionic fpos_t is a 64-bit offset; carry it as one
 int fgetpos_fake(FILE *f, void *pos) {
   if (is_urandom_file(f)) { if (pos) *(int64_t *)pos = 0; return 0; }
   if (!f || !pos || is_fake_file(f)) return -1;
+  if (pack_is(f)) { *(int64_t *)pos = pack_tell(f); return 0; }
   long p = ftell(f);
   if (p < 0) return -1;
   *(int64_t *)pos = p;
@@ -771,30 +839,35 @@ int fgetpos_fake(FILE *f, void *pos) {
 int fsetpos_fake(FILE *f, const void *pos) {
   if (is_urandom_file(f)) return 0;
   if (!f || !pos || is_fake_file(f)) return -1;
+  if (pack_is(f)) return pack_seek(f, *(const int64_t *)pos, SEEK_SET);
   return fseek(f, (long)*(const int64_t *)pos, SEEK_SET);
 }
 int fseeko_fake(FILE *f, int64_t off, int whence) {
   if (is_urandom_file(f)) return 0;
   if (!f || is_fake_file(f)) return -1;
+  if (pack_is(f)) return pack_seek(f, off, whence);
   return fseek(f, (long)off, whence);
 }
 int64_t ftello_fake(FILE *f) {
   if (!f || is_fake_file(f) || is_urandom_file(f)) return is_urandom_file(f) ? 0 : -1;
+  if (pack_is(f)) return pack_tell(f);
   return ftell(f);
 }
 long ftell_fake(FILE *f) {
   if (is_urandom_file(f)) return 0;
   if (!f || is_fake_file(f)) return -1;
+  if (pack_is(f)) return (long)pack_tell(f);
   return ftell(f);
 }
 int feof_fake(FILE *f) {
   if (is_urandom_file(f)) return 0; // never runs dry
   if (!f || is_fake_file(f)) return 1;
+  if (pack_is(f)) return pack_eof(f);
   return feof(f);
 }
 int fileno_fake(FILE *f) {
   if (is_urandom_file(f)) return URANDOM_FD;
-  if (!f || is_fake_file(f)) return -1;
+  if (!f || is_fake_file(f) || pack_is(f)) return -1;
   return fileno(f);
 }
 int fputs_fake(const char *s, FILE *f) {
@@ -803,6 +876,7 @@ int fputs_fake(const char *s, FILE *f) {
     if (s) mirror_fake_write(fake_file_index(f), s, strlen(s));
     return 0;
   }
+  if (pack_is(f)) return -1;
   return fputs(s ? s : "", f);
 }
 int vprintf_fake(const char *fmt, va_list va) {
@@ -1055,7 +1129,157 @@ int sts2_getentropy(void *buf, size_t len) {
   return 0;
 }
 
+// ---------------------------------------------------------------------------
+// pipe2 / ioctl / fcntl -- what .NET's console and file code needs of them
+// ---------------------------------------------------------------------------
+
+// A real, blocking, in-process pipe.
+//
+// System.Native creates one when the console or PosixSignalRegistration is first
+// used, and its signal thread then sleeps in read() on it for the life of the
+// process. With pipe2 failing, Console.Out threw on first use, which is why
+// nothing written with Console ever reached a log on this port. Nothing here
+// raises signals, so in practice the thread just sleeps.
+#define PIPE_FD_BASE 0x7F0FB00
+#define PIPE_COUNT   4
+
+typedef struct {
+  pthread_mutex_t lock;
+  pthread_cond_t  cv;
+  int used, rd_open, wr_open;
+  size_t head, len;
+  uint8_t buf[512];
+} FakePipe;
+
+static FakePipe s_pipes[PIPE_COUNT] = {
+  { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0, 0, { 0 } },
+  { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0, 0, { 0 } },
+  { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0, 0, { 0 } },
+  { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0, 0, { 0 } },
+};
+
+int sts2_is_pipe_fd(int fd) {
+  return fd >= PIPE_FD_BASE && fd < PIPE_FD_BASE + 2 * PIPE_COUNT;
+}
+static FakePipe *pipe_of(int fd) { return &s_pipes[(fd - PIPE_FD_BASE) / 2]; }
+static int pipe_is_writer(int fd) { return (fd - PIPE_FD_BASE) & 1; }
+
+int sts2_pipe2(int fds[2], int flags) {
+  (void)flags;
+  if (!fds) { errno = EFAULT; return -1; }
+  for (int i = 0; i < PIPE_COUNT; i++) {
+    FakePipe *p = &s_pipes[i];
+    pthread_mutex_lock(&p->lock);
+    const int mine = !p->used;
+    if (mine) { p->used = p->rd_open = p->wr_open = 1; p->head = p->len = 0; }
+    pthread_mutex_unlock(&p->lock);
+    if (!mine) continue;
+    fds[0] = PIPE_FD_BASE + i * 2;
+    fds[1] = PIPE_FD_BASE + i * 2 + 1;
+    debugPrintf("[pipe] pipe2 -> %#x / %#x\n", fds[0], fds[1]);
+    return 0;
+  }
+  errno = EMFILE;
+  return -1;
+}
+
+static ssize_t pipe_read(int fd, void *dst, size_t count) {
+  if (pipe_is_writer(fd)) { errno = EBADF; return -1; }
+  FakePipe *p = pipe_of(fd);
+  size_t done = 0;
+  pthread_mutex_lock(&p->lock);
+  while (!p->len && p->wr_open && p->rd_open) pthread_cond_wait(&p->cv, &p->lock);
+  while (done < count && p->len) {
+    ((uint8_t *)dst)[done++] = p->buf[p->head];
+    p->head = (p->head + 1) % sizeof(p->buf);
+    p->len--;
+  }
+  pthread_cond_broadcast(&p->cv);
+  pthread_mutex_unlock(&p->lock);
+  return (ssize_t)done;
+}
+
+ssize_t sts2_pipe_write(int fd, const void *src, size_t count) {
+  if (!pipe_is_writer(fd)) { errno = EBADF; return -1; }
+  FakePipe *p = pipe_of(fd);
+  size_t done = 0;
+  pthread_mutex_lock(&p->lock);
+  while (done < count && p->rd_open) {
+    if (p->len == sizeof(p->buf)) { pthread_cond_wait(&p->cv, &p->lock); continue; }
+    p->buf[(p->head + p->len) % sizeof(p->buf)] = ((const uint8_t *)src)[done++];
+    p->len++;
+    pthread_cond_broadcast(&p->cv);
+  }
+  pthread_mutex_unlock(&p->lock);
+  if (!done && count) { errno = EPIPE; return -1; }
+  return (ssize_t)done;
+}
+
+static int pipe_close(int fd) {
+  FakePipe *p = pipe_of(fd);
+  pthread_mutex_lock(&p->lock);
+  if (pipe_is_writer(fd)) p->wr_open = 0; else p->rd_open = 0;
+  if (!p->wr_open && !p->rd_open) p->used = 0;
+  pthread_cond_broadcast(&p->cv);
+  pthread_mutex_unlock(&p->lock);
+  return 0;
+}
+
+// ioctl: nothing here supports one, so say so.
+//
+// This returned 0, "done", for every request, and one caller believes it.
+// System.Native's File.Copy opens with ioctl(dst, FICLONE, src): success means
+// the filesystem cloned the file and there is nothing left to copy. Every
+// File.Copy therefore produced an EMPTY file and reported success. The same 0
+// told the terminal code it had read a termios structure nobody had filled in.
+int ioctl_fake(int fd, int request, ...) {
+  static int logged;
+  if (logged < 8) {
+    logged++;
+    debugPrintf("[ioctl] fd=%d request=%#x -> ENOTTY\n", fd, (unsigned)request);
+  }
+  errno = ENOTTY;
+  return -1;
+}
+
+// fcntl. newlib's takes newlib's command numbers and has no descriptor table to
+// duplicate from, so it is answered here in bionic's numbering.
+//
+// The one that matters is F_DUPFD_CLOEXEC on 0..2: Console.Error and Console.Out
+// each dup their descriptor first, and without it they throw. Handing back the
+// same number is safe because close_fake never closes the standard three.
+int fcntl_fake(int fd, int cmd, ...) {
+  va_list ap;
+  va_start(ap, cmd);
+  void *arg = va_arg(ap, void *);
+  va_end(ap);
+  switch (cmd) {
+    case 0:      // F_DUPFD
+    case 1030:   // F_DUPFD_CLOEXEC
+      if (fd >= 0 && fd <= 2) return fd;
+      debugPrintf("[fcntl] dup of fd %d refused\n", fd);
+      errno = EMFILE;
+      return -1;
+    case 1:      // F_GETFD
+    case 2:      // F_SETFD: no exec, so close-on-exec means nothing
+    case 4:      // F_SETFL
+    case 6:      // F_SETLK
+    case 7:      // F_SETLKW: one process, so every lock is granted
+      return 0;
+    case 3:      // F_GETFL
+      return 2;  // O_RDWR, blocking
+    case 5:      // F_GETLK
+      if (arg) *(int16_t *)arg = 2;  // F_UNLCK: nobody holds it
+      return 0;
+    default:
+      debugPrintf("[fcntl] fd=%d cmd=%d -> EINVAL\n", fd, cmd);
+      errno = EINVAL;
+      return -1;
+  }
+}
+
 ssize_t read_fake(int fd, void *dst, size_t count) {
+  if (sts2_is_pipe_fd(fd)) return pipe_read(fd, dst, count);
   if (fd == URANDOM_FD) {
     if (dst && count) randomGet(dst, count);
     static int logged;
@@ -1066,7 +1290,12 @@ ssize_t read_fake(int fd, void *dst, size_t count) {
     return (ssize_t)count;
   }
   ObbFd *o = obb_find(fd);
-  if (!o) return read(fd, dst, count);
+  if (!o) {
+    const uint64_t t = perf_begin();
+    const ssize_t got = read(fd, dst, count);
+    perf_end(PERF_READ, t, got > 0 ? (size_t)got : 0);
+    return got;
+  }
   mutexLock(&o->lock);
   uint8_t *out = dst;
   size_t done = 0;
@@ -1118,6 +1347,8 @@ off_t lseek_fake(int fd, off_t off, int whence) {
 
 int close_fake(int fd) {
   if (fd == URANDOM_FD) return 0;
+  if (fd >= 0 && fd <= 2) return 0;  // shared with every "dup", see fcntl_fake
+  if (sts2_is_pipe_fd(fd)) return pipe_close(fd);
   ObbFd *o = obb_find(fd);
   if (o) { mutexLock(&s_obb_table_lock); o->fd = -1; mutexUnlock(&s_obb_table_lock); }
   return close(fd);
@@ -1197,12 +1428,18 @@ FILE *fopen_fake(const char *path, const char *mode) {
     return (FILE *)&urandom_marker;
   char sb[640];
   path = sandbox_path(path, sb, sizeof(sb));
+  {
+    FILE *pack = pack_open(path, mode);
+    if (pack) return pack;
+  }
   // read probes into a non-existent directory can't succeed -> skip the SD hit
   if (strchr(mode, 'r') && !dir_exists_cached(path)) {
     g_fopen_calls++; g_fopen_fail++; io_maybe_log();
     return NULL;
   }
+  const uint64_t t = perf_begin();
   FILE *f = fopen(path, mode);
+  perf_end(PERF_READ, t, 0);
   if (!f && strchr(mode, 'r')) {
     f = fopen_region_fallback(path, mode);
     if (!f) {

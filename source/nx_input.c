@@ -37,6 +37,26 @@
  * module stays byte-identical to upstream.
  *
  * ===========================================================================
+ * Touch (config.txt: touch 1, the default)
+ * ===========================================================================
+ *
+ * touch_update() below, separate from nx_pointer: no cursor, no settings file,
+ * nothing to switch on. One finger is the left mouse button:
+ *
+ *   finger down   the mouse moves there, so the thing under it lights up and
+ *                 shows its tooltip; one frame later the button goes down. The
+ *                 game ignores clicks on a control that was not hovered first.
+ *   finger moves  drag (cards, the map, scroll lists)
+ *   finger up     the button goes up; the mouse stays, so the tooltip does too
+ *   second finger right click while the left button is down: puts a card back,
+ *                 like on the PC
+ *
+ * The game has a controller mode in which controls ignore the mouse. What ends it
+ * is any mouse BUTTON, and only the event after that one reaches the controls. So
+ * when the controller was used last, a touch starts with a click of a side button
+ * the game has no function for.
+ *
+ * ===========================================================================
  * Device arbitration
  * ===========================================================================
  *
@@ -84,21 +104,22 @@
 #define ABUTTON_PRIMARY     1
 #define ABUTTON_SECONDARY   2
 #define ABUTTON_TERTIARY    4
+#define ABUTTON_BACK        8
+// With other buttons down, and staying down (tools/apply_engine_patches.py).
+#define AMOTION_BUTTON_PRESS    11
+#define AMOTION_BUTTON_RELEASE  12
 
 // GodotLib.dispatchMouseEvent, per platform/android/java_godot_lib_jni.cpp:
 //
 //   void dispatchMouseEvent(JNIEnv*, jclass, jint event_type, jint button_mask,
-//                           jfloat x, jfloat y, jboolean double_click,
-//                           jboolean source_mouse_relative,
+//                           jfloat x, jfloat y, jfloat delta_x, jfloat delta_y,
+//                           jboolean double_click, jboolean source_mouse_relative,
 //                           jfloat pressure, jfloat tilt_x, jfloat tilt_y)
 //
-// ASSUMPTION, and the likeliest thing here to be wrong: pressure/tilt_x/tilt_y
-// were added in Godot 4.2 (godotengine/godot#80231). On an older engine this
-// passes three arguments too many. Under AAPCS64 the extras land in unread
-// float registers, so it is survivable -- but if clicks register at the wrong
-// place or double_click never fires, drop the last three and rebuild.
+// Checked against the 4.5.1 source this engine is built from.
 typedef void (*godot_mouse_fn)(void *env, void *cls, int event_type,
                                int button_mask, float x, float y,
+                               float delta_x, float delta_y,
                                uint8_t double_click, uint8_t relative,
                                float pressure, float tilt_x, float tilt_y);
 
@@ -167,7 +188,7 @@ static void resolve_mouse_fn(void) {
 
 static void send_mouse(int action, int mask, float x, float y, int dbl) {
   if (!s_mouse) return;
-  s_mouse(fake_env, jni_activity_class(), action, mask, x, y,
+  s_mouse(fake_env, jni_activity_class(), action, mask, x, y, 0.0f, 0.0f,
           (uint8_t)dbl, 0 /* not relative */, 1.0f, 0.0f, 0.0f);
 }
 
@@ -208,7 +229,7 @@ void nx_input_init(void) {
   // what a controller-only player wants.
   if (!config.virtual_cursor) {
     s_initialised = 0;
-    inLog("pointer DISABLED (virtual_cursor 0); controller input only\n");
+    inLog("controller%s\n", config.touch ? " + touchscreen" : " only (touch 0)");
     return;
   }
 
@@ -231,7 +252,90 @@ int nx_input_cursor_visible(void) {
 // per-frame
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// touch
+// ---------------------------------------------------------------------------
+
+typedef enum {
+  TOUCH_NONE,      // no finger
+  TOUCH_LANDED,    // the mouse is there, the button not down yet
+  TOUCH_HELD,      // left button down
+  TOUCH_DONE,      // a second finger ended this one; wait until all are up
+} TouchPhase;
+
+static TouchPhase s_touch;
+static uint32_t   s_finger;
+static float      s_tx, s_ty;
+static int        s_pad_last = 1;   // the controller was used after the last touch
+
+void nx_input_note_pad(void) { s_pad_last = 1; }
+
+static void touch_update(void) {
+  HidTouchScreenState st = {0};
+  if (hidGetTouchScreenStates(&st, 1) < 1) st.count = 0;
+  if (st.count == 0 && s_touch == TOUCH_NONE) return;
+  resolve_mouse_fn();
+
+  // The panel reports 1280x720 whatever size the game renders at.
+  const float sx = screen_width / 1280.0f, sy = screen_height / 720.0f;
+  const HidTouchState *t = NULL;
+  if (s_touch == TOUCH_NONE) {
+    t = &st.touches[0];
+    s_finger = t->finger_id;
+  } else {
+    for (int i = 0; i < st.count; i++)
+      if (st.touches[i].finger_id == s_finger) t = &st.touches[i];
+  }
+  const float x = t ? t->x * sx : s_tx, y = t ? t->y * sy : s_ty;
+  const int moved = fabsf(x - s_tx) > 0.5f || fabsf(y - s_ty) > 0.5f;
+  s_tx = x;
+  s_ty = y;
+
+  switch (s_touch) {
+    case TOUCH_NONE:
+      if (s_pad_last) {
+        s_pad_last = 0;
+        send_mouse(AMOTION_DOWN, ABUTTON_BACK, x, y, 0);
+        send_mouse(AMOTION_UP, 0, x, y, 0);
+      }
+      send_mouse(AMOTION_HOVER_MOVE, 0, x, y, 0);
+      s_touch = TOUCH_LANDED;
+      break;
+
+    case TOUCH_LANDED:
+      // Also when the finger is gone already: a tap shorter than a frame is
+      // still a tap. Its release follows next time round.
+      if (moved) send_mouse(AMOTION_HOVER_MOVE, 0, x, y, 0);
+      send_mouse(AMOTION_DOWN, ABUTTON_PRIMARY, x, y, 0);
+      s_touch = TOUCH_HELD;
+      break;
+
+    case TOUCH_HELD:
+      if (!t) {
+        send_mouse(AMOTION_UP, 0, x, y, 0);
+        s_touch = TOUCH_NONE;
+      } else if (st.count > 1) {
+        // The left button stays down until the fingers are gone: releasing it
+        // now would play a dragged card before the right button cancels it.
+        send_mouse(AMOTION_BUTTON_PRESS, ABUTTON_PRIMARY | ABUTTON_SECONDARY, x, y, 0);
+        send_mouse(AMOTION_BUTTON_RELEASE, ABUTTON_PRIMARY, x, y, 0);
+        s_touch = TOUCH_DONE;
+      } else if (moved) {
+        send_mouse(AMOTION_MOVE, ABUTTON_PRIMARY, x, y, 0);
+      }
+      break;
+
+    case TOUCH_DONE:
+      if (st.count == 0) {
+        send_mouse(AMOTION_UP, 0, x, y, 0);
+        s_touch = TOUCH_NONE;
+      }
+      break;
+  }
+}
+
 void nx_input_update(void) {
+  if (config.touch && !s_initialised) touch_update();
   if (!s_initialised) return;
   resolve_mouse_fn();
 

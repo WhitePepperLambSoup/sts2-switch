@@ -51,6 +51,7 @@
 #include <stddef.h>
 #include <string.h>
 
+#include "config.h"
 #include "spirv_patch.h"
 #include "util.h"
 
@@ -157,7 +158,8 @@ uint32_t spirv_neutralize_ssbo_loop_bounds(uint32_t *code, size_t words) {
           break;
         }
 
-        debugPrintf("[spv] loop bound neutralised: cmp@%u  %%%u (SSBO load) -> "
+        if (config.vk_verbose)
+          debugPrintf("[spv] loop bound neutralised: cmp@%u  %%%u (SSBO load) -> "
                     "%%%u (const 0)\n", ci, b, zero);
         code[ci+4] = zero;
         patched++;

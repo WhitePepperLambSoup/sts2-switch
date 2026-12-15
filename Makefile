@@ -45,13 +45,16 @@ LDFLAGS	=	-specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) \
 			-Wl,--wrap,vkCmdBindPipeline -Wl,--wrap,vkCreateShaderModule \
 			-Wl,--wrap,nouveau_horizon_gm20b_build_cache_acquire \
 			-Wl,--wrap,nouveau_horizon_gm20b_build_full_barrier_acquire \
-			-Wl,--wrap,nouveau_horizon_gm20b_build_fence
+			-Wl,--wrap,nouveau_horizon_gm20b_build_fence \
+			-Wl,--wrap,__libnx_exception_entry
 #            ^ gpu_arena.c. libdrm_nouveau and mesa are linked INTO the NRO, so
 #              their memalign calls never pass through the import table -- that
 #              only serves the .so modules we load ourselves. --wrap is the only
 #              way to see them. Just these two: nouveau_bo_new uses memalign and
 #              free exclusively, and every extra wrap is a chance to break
 #              something unrelated to GPU buffers.
+#              __libnx_exception_entry is nullref_entry.s: a null reference in
+#              C# becomes an exception there, everything else goes on to libnx.
 
 # StS2's libgodot_android.so ships BOTH backends -- 242 vk* symbols and a
 # libvulkan.so dlopen -- unlike drmariomania_nx's engine, whose original note

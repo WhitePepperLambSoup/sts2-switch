@@ -48,6 +48,7 @@
 #include <vulkan/vulkan.h>
 
 #include "config.h"
+#include "perf.h"
 #include "spirv_patch.h"
 #include "vk_validate.h"
 #include "util.h"
@@ -274,7 +275,7 @@ shim_vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice dev, VkFormat fmt,
     return;
   }
   g_real_get_fmt_props(dev, fmt, out);
-  if (out) log_format_support(fmt, out);
+  if (out && config.vk_verbose) log_format_support(fmt, out);
 }
 
 // ---------------------------------------------------------------------------
@@ -482,15 +483,14 @@ static const VkEntry k_entries[] = {
 // One place that decides whether a name is one of ours, used by every
 // resolution path so they cannot disagree.
 void *vulkan_shim_device_override(const char *name) {
-  if (!config.vk_validate && !config.patch_loop_bounds) return NULL;
   if (config.vk_validate) {
     if (!strcmp(name, "vkCreateBuffer"))         return (void *)&__wrap_vkCreateBuffer;
     if (!strcmp(name, "vkUpdateDescriptorSets")) return (void *)&__wrap_vkUpdateDescriptorSets;
     if (!strcmp(name, "vkCmdBindPipeline"))      return (void *)&__wrap_vkCmdBindPipeline;
   }
-  if (config.patch_loop_bounds && !strcmp(name, "vkCreateShaderModule"))
-    return (void *)&__wrap_vkCreateShaderModule;
-  return NULL;
+  // Timed versions of what can make a frame slow. The one for
+  // vkCreateShaderModule includes patch_loop_bounds (__wrap_vkCreateShaderModule).
+  return perf_vk_override(name);
 }
 
 void *vulkan_shim_find(const char *symbol) {

@@ -114,6 +114,7 @@ int godot_ext_void(const char *name, va_list va) {
   // where the user lands, and relaunching from there is one button.
   if (!strcmp(name, "restart")) {
     gxLog("restart() requested -> treating as quit\n");
+    sts2_stats_note("quit requested: Godot restart() (treated as quit)");
     jni_quit_requested = 1;
     return 1;
   }

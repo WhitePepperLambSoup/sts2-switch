@@ -21,6 +21,8 @@
 #include <switch.h>
 
 #include "config.h"
+#include "pack_io.h"
+#include "perf.h"
 #include "app_paths.h"
 #include "util.h"
 #include "libc_shim.h"
@@ -444,25 +446,16 @@ typedef struct {
   FILE *f;
   int64_t size;
   int eof;
-  int poolable; // .pck handle: park on close instead of fclose
 } GdFile;
 
 static GdFile gd_files[MAX_GD_FILES];
 static Mutex gd_file_lock;
 
-// FileAccessPack opens the SAME .pck once per resource; each fopen costs a
-// fatfs path walk. Park closed pck handles and hand them back on the next
-// open of the same path -- reopening becomes a rewind.
-#define PCK_POOL_N 8
-static FILE *pck_pool[PCK_POOL_N];
-static int64_t pck_pool_size = -1;
-static char pck_pool_path[288];
-
-static int path_is_pck(const char *p) {
-  size_t l = strlen(p);
-  return l > 4 && strcmp(p + l - 4, ".pck") == 0;
-}
-
+// The .pck files do not go through stdio at all: FileAccessPack opens the same
+// pack once per resource, and pack_io.c makes that free. It also replaces a pool
+// of parked handles that stood here and remembered ONE path for all of them, so
+// with a second pack (sts2_astc.pck) a handle of the first could be handed out
+// for it.
 // godot FileAccess::ModeFlags
 #define GD_READ 1
 #define GD_WRITE 2
@@ -481,60 +474,34 @@ static int gd_file_open(const char *path, int mode) {
   char buf[512];
   resolve_gd_path(ACCESS_FILESYSTEM, path, buf, sizeof(buf));
 
-  FILE *f = NULL;
-  int64_t known_size = -1;
-  const int poolable = (mode == GD_READ && path_is_pck(buf));
-  if (poolable) {
-    mutexLock(&gd_file_lock);
-    if (strcmp(pck_pool_path, buf) == 0) {
-      for (int i = 0; i < PCK_POOL_N; i++) {
-        if (pck_pool[i]) {
-          f = pck_pool[i];
-          pck_pool[i] = NULL;
-          known_size = pck_pool_size;
-          break;
-        }
-      }
-    }
-    mutexUnlock(&gd_file_lock);
-    if (f) {
-      fseek(f, 0, SEEK_SET);
-      clearerr(f);
-    }
-  }
-
+  FILE *f = pack_open(buf, m);
   if (!f) {
+    const uint64_t t = perf_begin();
     f = fopen(buf, m);
+    perf_end(PERF_READ, t, 0);
 #if VERBOSE_IO
     debugPrintf("[jni] fileOpen(\"%s\" -> \"%s\", %d) = %p\n", path, buf, mode, (void *)f);
 #endif
     if (!f) return -1;
     setvbuf(f, NULL, _IOFBF, 64 * 1024);
   }
+  fseeko_fake(f, 0, SEEK_END);
+  const int64_t size = ftello_fake(f);
+  fseeko_fake(f, 0, SEEK_SET);
 
   mutexLock(&gd_file_lock);
   for (int i = 0; i < MAX_GD_FILES; i++) {
     if (!gd_files[i].f) {
       gd_files[i].f = f;
       gd_files[i].eof = 0;
-      gd_files[i].poolable = poolable;
-      if (known_size >= 0) {
-        gd_files[i].size = known_size;
-      } else {
-        fseek(f, 0, SEEK_END);
-        gd_files[i].size = ftell(f);
-        fseek(f, 0, SEEK_SET);
-        if (poolable) {
-          pck_pool_size = gd_files[i].size;
-          strncpy(pck_pool_path, buf, sizeof(pck_pool_path) - 1);
-        }
-      }
+      gd_files[i].size = size;
       mutexUnlock(&gd_file_lock);
       return i + 1;
     }
   }
   mutexUnlock(&gd_file_lock);
-  fclose(f);
+  fclose_fake(f);
+  debugPrintf("[jni] fileOpen: all %d file slots in use\n", MAX_GD_FILES);
   return -1;
 }
 
@@ -548,16 +515,7 @@ static void gd_file_close(int id) {
   GdFile *g = gd_file_get(id);
   if (!g) return;
   mutexLock(&gd_file_lock);
-  if (g->poolable) {
-    for (int i = 0; i < PCK_POOL_N; i++) {
-      if (!pck_pool[i]) {
-        pck_pool[i] = g->f;
-        g->f = NULL;
-        break;
-      }
-    }
-  }
-  if (g->f) fclose(g->f);
+  if (g->f) fclose_fake(g->f);
   g->f = NULL;
   mutexUnlock(&gd_file_lock);
 }
@@ -631,7 +589,12 @@ static juint call_boolean(void *recv, FakeID *id, va_list va) {
   TRY_FMOD((juint)fr.z);
 
   // Godot class
-  if (!strcmp(name, "forceQuit")) { jni_quit_requested = 1; return 1; }
+  if (!strcmp(name, "forceQuit")) {
+    debugPrintf("[quit] Godot forceQuit()\n");
+    sts2_stats_note("quit requested: Godot forceQuit() (SceneTree.quit / engine quit)");
+    jni_quit_requested = 1;
+    return 1;
+  }
   if (!strcmp(name, "requestPermission"))  return 1;
   if (!strcmp(name, "requestPermissions")) return 1;
   if (!strcmp(name, "isDarkModeSupported") || !strcmp(name, "isDarkMode")) return 0;
@@ -728,13 +691,13 @@ static juint call_boolean(void *recv, FakeID *id, va_list va) {
   // FileAccessHandler
   if (!strcmp(name, "isFileEof")) {
     GdFile *g = gd_file_get(va_arg(va, int));
-    return g ? (juint)(g->eof || feof(g->f)) : 1;
+    return g ? (juint)(g->eof || feof_fake(g->f)) : 1;
   }
   if (!strcmp(name, "fileWrite")) {
     GdFile *g = gd_file_get(va_arg(va, int));
     FakeObject *bb = va_arg(va, void *);
     if (!g || !bb || bb->tag != TAG_OBJECT || bb->kind != K_BYTEBUF) return 0;
-    return fwrite(bb->ptr, 1, (size_t)bb->cap, g->f) == (size_t)bb->cap ? 1 : 0;
+    return fwrite_fake(bb->ptr, 1, (size_t)bb->cap, g->f) == (size_t)bb->cap ? 1 : 0;
   }
   // gaps found by the APK cross-reference (docs/JNI_SURFACE.md). Last, so the
   // handlers above -- which are hardware-tested in drmariomania_nx -- win.
@@ -775,14 +738,14 @@ static juint call_int(void *recv, FakeID *id, va_list va) {
     GdFile *g = gd_file_get(va_arg(va, int));
     FakeObject *bb = va_arg(va, void *);
     if (!g || !bb || bb->tag != TAG_OBJECT || bb->kind != K_BYTEBUF) return 0;
-    size_t got = fread(bb->ptr, 1, (size_t)bb->cap, g->f);
+    size_t got = fread_fake(bb->ptr, 1, (size_t)bb->cap, g->f);
     if (got < (size_t)bb->cap) g->eof = 1;
     return (juint)got;
   }
   if (!strcmp(name, "fileResize")) {
     GdFile *g = gd_file_get(va_arg(va, int));
     int64_t len = va_arg(va, int64_t);
-    if (!g) return 1; // FAILED
+    if (!g || pack_is(g->f)) return 1; // FAILED
     fflush(g->f);
     if (ftruncate(fileno(g->f), (off_t)len) != 0) return 1;
     if (g->size > len) g->size = len;
@@ -806,7 +769,7 @@ static juint call_long(void *recv, FakeID *id, va_list va) {
   }
   if (!strcmp(name, "fileGetPosition")) {
     GdFile *g = gd_file_get(va_arg(va, int));
-    return g ? (juint)ftell(g->f) : 0;
+    return g ? (juint)ftello_fake(g->f) : 0;
   }
   if (!strcmp(name, "fileSize") || !strcmp(name, "fileLastModified") || !strcmp(name, "fileLastAccessed")) {
     const char *p = obj_str(va_arg(va, void *));
@@ -819,6 +782,35 @@ static juint call_long(void *recv, FakeID *id, va_list va) {
   // DirectoryAccessHandler
   if (!strcmp(name, "getSpaceLeft")) return 1024ull * 1024 * 1024; // 1 GiB
   return 0;
+}
+
+// The language the console is set to, in Android's spelling.
+//
+// This was a constant, en_US, so a first start was in English whatever the
+// console said. The game itself only understands a few of these without ICU
+// (zh_*, pt_*); the others fall back to English inside the game, as before. A
+// language chosen in the game's settings always wins over this one.
+static const char *device_locale(void) {
+  static char loc[16];
+  if (loc[0]) return loc;
+
+  u64 code = 0;                       // up to eight characters, "zh-Hans"
+  if (R_SUCCEEDED(setInitialize())) {
+    if (R_FAILED(setGetSystemLanguage(&code))) code = 0;
+    setExit();
+  }
+  char sys[9] = { 0 };
+  memcpy(sys, &code, sizeof(code));
+
+  if (!sys[0])                                                 strcpy(loc, DEVICE_LOCALE);
+  else if (!strcmp(sys, "zh-Hans") || !strcmp(sys, "zh-CN"))   strcpy(loc, "zh_CN");
+  else if (!strcmp(sys, "zh-Hant") || !strcmp(sys, "zh-TW"))   strcpy(loc, "zh_TW");
+  else {
+    strcpy(loc, sys);
+    for (char *c = loc; *c; c++) if (*c == '-') *c = '_';
+  }
+  debugPrintf("[jni] console language '%s' -> locale %s\n", sys, loc);
+  return loc;
 }
 
 static void *call_object(void *recv, FakeID *id, va_list va) {
@@ -874,7 +866,7 @@ static void *call_object(void *recv, FakeID *id, va_list va) {
   }
   if (!strcmp(name, "getClassLoader"))  return make_generic(K_GENERIC);
   // GodotIO
-  if (!strcmp(name, "getLocale"))    return jni_make_string(DEVICE_LOCALE);
+  if (!strcmp(name, "getLocale"))    return jni_make_string(device_locale());
   if (!strcmp(name, "getModel"))     return jni_make_string("Nintendo Switch");
   if (!strcmp(name, "getUniqueID"))  return jni_make_string("nintendo-switch");
   // Logged, because whether this is called at all is the open question.
@@ -939,19 +931,19 @@ static void call_void(void *recv, FakeID *id, va_list va) {
   if (!strcmp(name, "fileSeek")) {
     GdFile *g = gd_file_get(va_arg(va, int));
     int64_t pos = va_arg(va, int64_t);
-    if (g) { fseek(g->f, (long)pos, SEEK_SET); g->eof = 0; }
+    if (g) { fseeko_fake(g->f, pos, SEEK_SET); g->eof = 0; }
     return;
   }
   if (!strcmp(name, "fileSeekFromEnd")) {
     GdFile *g = gd_file_get(va_arg(va, int));
     int64_t pos = va_arg(va, int64_t);
-    if (g) { fseek(g->f, (long)-pos, SEEK_END); g->eof = 0; }
+    if (g) { fseeko_fake(g->f, -pos, SEEK_END); g->eof = 0; }
     return;
   }
   if (!strcmp(name, "fileClose")) { gd_file_close(va_arg(va, int)); return; }
   if (!strcmp(name, "fileFlush")) {
     GdFile *g = gd_file_get(va_arg(va, int));
-    if (g) fflush(g->f);
+    if (g) fflush_fake(g->f);
     return;
   }
   if (!strcmp(name, "setFileEof")) {

@@ -118,6 +118,13 @@ int     sts2_getentropy(void *buf, size_t len);
 off_t lseek_fake(int fd, off_t off, int whence);
 int close_fake(int fd);
 
+int sts2_is_pipe_fd(int fd);
+int sts2_pipe2(int fds[2], int flags);
+ssize_t sts2_pipe_write(int fd, const void *src, size_t count);
+int ioctl_fake(int fd, int request, ...);
+int fcntl_fake(int fd, int cmd, ...);
+uint64_t sts2_path_ino(const char *path);
+
 // running total of bytes served from the OBB (for load detection)
 uint64_t obb_bytes_total(void);
 int obb_fallback_path(const char *path, char *out, size_t outsz);

@@ -154,11 +154,15 @@ int sts2_uname(void *buf) {
   return 0;
 }
 
-// _exit. Reached from the runtime's abort paths. Routing through fatal_error
-// keeps the message on screen instead of the process vanishing, which is the
-// difference between a report and a silent close.
+// _exit. Reached from the runtime's abort paths. Not fatal_error: by now the
+// renderer owns the display, so its text console has nowhere to draw and the
+// process would sit waiting for an A press nobody can see. The reason goes to
+// sts2_debug.log and boot_stats.txt instead.
 void sts2_exit_now(int status) {
-  fatal_error("libsts2.so called _exit(%d)\nThe .NET runtime terminated the process.", status);
+  char why[80];
+  snprintf(why, sizeof(why), "libsts2.so called _exit(%d) (.NET runtime terminated)", status);
+  if (status == 0) sts2_terminate(why);
+  sts2_die(why);
 }
 
 // ---------------------------------------------------------------------------

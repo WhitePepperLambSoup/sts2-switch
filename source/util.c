@@ -12,36 +12,36 @@
 #include <stdarg.h>
 #include <string.h>
 #include <unistd.h>
+#include <netinet/in.h>   // __nxlink_host
 
 #include "util.h"
 #include "config.h"
 #include "jni_fake.h"
 #include "app_paths.h"
+#include "clocks.h"
 
 #if DEBUG_LOG
 
 static int s_nxlinkSock = -1;
 static FILE *s_log = NULL; // persistent log handle, buffered (see debugFlush)
 
-// 1 until the frame loop is proven healthy; see debugPrintf. Starts on so the
-// riskiest phase -- module load, GC init, managed startup -- is never lost to
-// a Data Abort truncating the buffer.
-static int s_eager_flush = 1;
+// 1 = flush after every line. Off unless config.txt says `eager_log 1`: each flush
+// is a synchronous SD write, and the engine logs hundreds of lines while loading.
+// The crash handler, sts2_die and sts2_terminate flush before the process ends,
+// and stats_mark() flushes at every boot phase, so what is at risk is the last few
+// lines before a power cut.
+static int s_eager_flush = 0;
 
 static void initNxLink(void) {
+  // Started from the SD card there is no PC on the other end, and bringing up the
+  // socket service just to find that out costs memory and time.
+  if (__nxlink_host.s_addr == 0)
+    return;
   if (R_FAILED(socketInitializeDefault()))
     return;
   s_nxlinkSock = nxlinkStdio();
   if (s_nxlinkSock < 0)
     socketExit();
-}
-
-static void deinitNxLink(void) {
-  if (s_nxlinkSock >= 0) {
-    close(s_nxlinkSock);
-    socketExit();
-    s_nxlinkSock = -1;
-  }
 }
 
 // sdmc is mounted by the time userAppInit runs, so open the log once here
@@ -53,17 +53,92 @@ void userAppInit(void) {
   s_log = fopen(app_paths_log_file(), "w");
   if (!s_log) s_log = fopen(LOG_NAME, "w"); // fall back to the launch CWD
   if (s_log) {
+    setvbuf(s_log, NULL, _IOFBF, 64 * 1024);
     fputs("== sts2 log open ==\n", s_log);
     fflush(s_log);
   }
 }
 
-void userAppExit(void) {
-  if (s_log) { fclose(s_log); s_log = NULL; }
-  deinitNxLink();
+#endif
+
+// Ends the process the way the system expects an application to end.
+//
+// svcExitProcess() alone is not enough: an application that disappears without
+// ISelfController::Exit (command 0) counts as crashed, and the console shows
+// "The software was closed because an error occurred" even for an ordinary
+// quit. libnx sends that command itself, but only from _appletCleanup in an
+// NSO build or with __nx_applet_exit_mode == 1, so not for an NRO.
+//
+// After Exit the system terminates the process from outside. The sleep gives it
+// time to; svcExitProcess() is the fallback if it never comes (or if this runs
+// as the album applet, where Exit is a different command).
+static void end_application(void) {
+  clocks_restore();
+  const AppletType type = appletGetAppletType();
+  Service *self = appletGetServiceSession_SelfController();
+  if ((type == AppletType_Application || type == AppletType_SystemApplication) &&
+      self && serviceIsActive(self)) {
+    const Result rc = serviceDispatch(self, 0);
+    debugPrintf("[exit] ISelfController::Exit -> 0x%x\n", rc);
+    debugFlush();
+    if (R_SUCCEEDED(rc)) svcSleepThread(10ull * 1000 * 1000 * 1000);
+  }
+  svcExitProcess();
 }
 
-#endif
+// Backstop for any exit()/abort() that has no hook of its own (newlib asserts
+// in the wrapper, Mesa, a libc call from a module we did not intercept). libnx
+// runs this from __libnx_exit, after the C/C++ destructors and before it would
+// hand control back to hbloader. Handing it back is what turns every exit into
+// a crash report (see sts2_terminate), so end the process here instead.
+//
+// No boot_stats line: newlib's exit cleanup may already have closed that FILE.
+// debugPrintf/debugFlush on a closed FILE are refused by newlib, not a fault.
+void userAppExit(void) {
+  debugPrintf("== process exit via the libnx exit path (exit/abort without a hook) ==\n");
+  debugFlush();
+  end_application();
+}
+
+void sts2_terminate(const char *reason) {
+  debugPrintf("== terminating: %s ==\n", reason ? reason : "(no reason)");
+  debugFlush();
+  sts2_stats_note(reason ? reason : "terminating (no reason)");
+  // Not exit(): it runs atexit and static destructors (the engine's, FMOD's,
+  // libc++'s) while other threads are still inside those objects, and then
+  // returns to hbloader, which unmaps the code those threads are running.
+  end_application();
+  __builtin_unreachable();
+}
+
+void sts2_die(const char *reason) {
+  if (!reason) reason = "(no reason)";
+  debugPrintf("== FATAL: %s ==\n", reason);
+  debugFlush();
+  sts2_stats_note(reason);
+
+  // One dialog per process. A second thread that fails while it is open (the
+  // first failure often takes others down) must not end the process under it.
+  static int s_claimed;
+  if (__atomic_exchange_n(&s_claimed, 1, __ATOMIC_SEQ_CST))
+    for (;;) svcSleepThread(1000ull * 1000 * 1000);
+
+  // Say why on screen, so a failure can be read (or photographed) without
+  // taking the SD card out. Everything is already in the logs by now, so it
+  // does not matter if the dialog itself cannot be shown.
+  const AppletType type = appletGetAppletType();
+  if (type == AppletType_Application || type == AppletType_SystemApplication) {
+    static ErrorApplicationConfig cfg;  // 4 KB, too much for a worker's stack
+    static char text[640];
+    snprintf(text, sizeof(text),
+             "Slay the Spire 2 已停止 / has stopped\n\n%s\n\n"
+             "sts2_debug.log, boot_stats.txt", reason);
+    Result rc = errorApplicationCreate(&cfg, text, NULL);
+    if (R_SUCCEEDED(rc)) rc = errorApplicationShow(&cfg);
+    debugPrintf("[exit] error dialog -> 0x%x\n", rc);
+  }
+  sts2_terminate("after a fatal error");
+}
 
 int debugPrintf(char *text, ...) {
 #if DEBUG_LOG
@@ -73,21 +148,6 @@ int debugPrintf(char *text, ...) {
     va_start(list, text);
     vfprintf(s_log, text, list);
     va_end(list);
-    // Eager flush during BOOT ONLY.
-    //
-    // The note below is right that per-line flushing made asset loading slow,
-    // and it is right that debugFlush() covers a clean abort/exit. What it
-    // could not cover is exactly what has happened on all three hardware runs
-    // so far: an unhandled Data Abort, where the buffered tail is lost and the
-    // log stops mid-word at the most interesting moment.
-    //
-    // So the tradeoff is resolved by phase instead of globally. Flushing stays
-    // on until main() has proven the frame loop is running (debugSetEagerFlush(0)
-    // after a few steps), which covers module loading, GC init and everything
-    // else that has failed so far, and costs nothing once the game is past it
-    // -- asset loading happens after that point, not before.
-    //
-    // Set `eager_log 1` in config.txt to keep it on permanently.
     if (s_eager_flush) fflush(s_log);
 
     // NOT flushed per line anymore (03/ago): with the game actually
@@ -103,9 +163,11 @@ int debugPrintf(char *text, ...) {
     // lose the last buffered lines now.
   }
 
-  va_start(list, text);
-  vprintf(text, list);
-  va_end(list);
+  if (s_nxlinkSock >= 0) {
+    va_start(list, text);
+    vprintf(text, list);
+    va_end(list);
+  }
 #endif
   return 0;
 }
@@ -125,7 +187,7 @@ void debugSetEagerFlush(int on) {
   s_eager_flush = on ? 1 : 0;
   if (s_log) {
     fflush(s_log);
-    fprintf(s_log, "== per-line log flushing %s ==\n", on ? "ON" : "OFF (boot complete)");
+    fprintf(s_log, "== per-line log flushing %s ==\n", on ? "ON" : "OFF");
     fflush(s_log);
   }
 #else
@@ -202,6 +264,8 @@ int sts2_game_is_background(void) { return s_game_background; }
 // main.c already polls, instead of adding a second quit path that could
 // disagree with it.
 void sts2_request_quit(void) {
+  debugPrintf("[quit] NGame.Quit -> sts2_request_quit\n");
+  sts2_stats_note("quit requested: NGame.Quit (sts2_request_quit)");
   jni_quit_requested = 1;
 }
 

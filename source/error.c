@@ -16,13 +16,26 @@
 #include "error.h"
 
 void fatal_error(const char *fmt, ...) {
+  // Into the logs first: the console below only works while nothing else owns
+  // the display, and this is the only record if it does not.
+  char msg[512];
+  va_list list;
+  va_start(list, fmt);
+  vsnprintf(msg, sizeof(msg), fmt, list);
+  va_end(list);
+  debugPrintf("[fatal_error] %s\n", msg);
+  debugFlush();
+  for (char *c = msg; *c; c++) if (*c == '\n') *c = ' ';
+  char note[560];
+  snprintf(note, sizeof(note), "fatal_error: %s", msg);
+  sts2_stats_note(note);
+
   PadState pad;
   padConfigureInput(1, HidNpadStyleSet_NpadStandard);
   padInitializeDefault(&pad);
 
   consoleInit(NULL);
 
-  va_list list;
   va_start(list, fmt);
   vprintf(fmt, list);
   va_end(list);
@@ -38,5 +51,5 @@ void fatal_error(const char *fmt, ...) {
   }
 
   consoleExit(NULL);
-  exit(1);
+  sts2_terminate("fatal_error acknowledged");
 }

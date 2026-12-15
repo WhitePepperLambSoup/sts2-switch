@@ -18,6 +18,23 @@ int debugPrintf(char *text, ...);
 // so anything about to end the process needs this first.
 void debugFlush(void);
 
+// Ends the whole process, from any thread, after writing `reason` to
+// sts2_debug.log and boot_stats.txt. Every exit path goes through this instead
+// of exit()/abort()/__libnx_exit(): those return to hbloader, which unmaps the
+// NRO while FMOD/.NET/pthread workers are still alive, and the first of them
+// to wake faults on unmapped code -- an "error occurred, software closed"
+// report that hides the real reason the game stopped. See util.c.
+void sts2_terminate(const char *reason) __attribute__((noreturn));
+
+// The same for a failure: logs `reason`, shows it in the system error dialog,
+// then terminates. For abort(), a nonzero exit() and anything else the player
+// did not ask for.
+void sts2_die(const char *reason) __attribute__((noreturn));
+
+// Appends a timestamped line to boot_stats.txt. Always on, DEBUG_LOG or not.
+// Defined in main.c next to the rest of the boot telemetry.
+void sts2_stats_note(const char *what);
+
 void cpu_boost(int on);
 
 // the engine reads its stack-protector canary from tpidr_el0 + 0x28 (bionic).

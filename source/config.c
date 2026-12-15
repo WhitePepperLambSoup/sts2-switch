@@ -40,6 +40,11 @@
   CONFIG_VAR_INT(enable_spine); \
   CONFIG_VAR_INT(use_cmdline_assemblies); \
   CONFIG_VAR_INT(eager_log); \
+  CONFIG_VAR_INT(engine_verbose); \
+  CONFIG_VAR_INT(cpu_mhz); \
+  CONFIG_VAR_INT(gpu_mhz); \
+  CONFIG_VAR_INT(mem_mhz); \
+  CONFIG_VAR_INT(touch); \
   CONFIG_VAR_INT(enable_vulkan); \
   CONFIG_VAR_INT(emu_vulkan); \
   CONFIG_VAR_INT(vk_verbose); \
@@ -53,6 +58,7 @@
   CONFIG_VAR_INT(gpu_arena_mb); \
   CONFIG_VAR_INT(heap_canary); \
   CONFIG_VAR_INT(no_hover_tips); \
+  CONFIG_VAR_INT(managed_nullref); \
   CONFIG_VAR_INT(mem_trend); \
   CONFIG_VAR_INT(gpu_arena_early); \
   CONFIG_VAR_INT(watchdog_stall_s); \
@@ -133,6 +139,11 @@ int read_config(const char *file) {
   config.enable_spine = 1;
   config.use_cmdline_assemblies = 0;
   config.eager_log = 0;
+  config.engine_verbose = 0;
+  config.cpu_mhz = 1785;
+  config.gpu_mhz = 460;
+  config.mem_mhz = 1600;
+  config.touch = 1;
   config.enable_vulkan = 1;
   config.vk_verbose = 1;
   config.trace_all = 0;
@@ -162,6 +173,7 @@ int read_config(const char *file) {
   config.gpu_arena_mb = 0;
   config.heap_canary = 0;
   config.no_hover_tips = 0;
+  config.managed_nullref = 1;
   config.mem_trend = 0;
   config.gpu_arena_early = 0;
   config.watchdog_stall_s = 0;

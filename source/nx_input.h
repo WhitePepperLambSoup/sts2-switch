@@ -15,6 +15,10 @@ void nx_input_init(void);
 // Once per frame on the engine thread, from poll_input().
 void nx_input_update(void);
 
+// The player used the controller. The game switches between controller and mouse
+// mode by what it last heard from; the next touch has to switch it back first.
+void nx_input_note_pad(void);
+
 // Draws the cursor. Must be called with the engine's GL context current, right
 // before eglSwapBuffers, so it lands on top of the finished frame. Saves and
 // restores all GL state itself.

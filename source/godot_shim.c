@@ -250,8 +250,12 @@ int mkstemp_fake(char *tmpl) {
       memcpy(tmpl + l - 6, six, 6);
       tmpl[l] = '\0';
     }
-    int fd = open(tmpl, O_RDWR | O_CREAT | O_EXCL, 0600);
+    // Rebased like every other path call, and only for the open: the caller
+    // gets its own spelling back and will pass that to unlink or rename.
+    char sb[640];
+    int fd = open(sandbox_path(tmpl, sb, sizeof(sb)), O_RDWR | O_CREAT | O_EXCL, 0600);
     if (fd >= 0) return fd;
+    if (errno != EEXIST) return -1;  // a missing directory will not appear by retrying
   }
   errno = EEXIST;
   return -1;
@@ -305,8 +309,13 @@ int sts2_rename_replacing(const char *src, const char *dst) {
   int rc = rename(src, dst);
   if (rc == 0) return 0;
 
+  // Without a source there is nothing to replace the destination WITH, and
+  // removing it would turn a failed rename into a lost file.
   struct stat st;
-  if (stat(dst, &st) != 0) return rc;   // destination absent: a real failure
+  const int err = errno;
+  if (stat(src, &st) != 0) { errno = err; return rc; }
+  if (stat(dst, &st) != 0) { errno = err; return rc; }  // destination absent: a real failure
+  if (S_ISDIR(st.st_mode)) { errno = err; return rc; }  // never replace a directory
 
   if (remove(dst) != 0) {
     debugPrintf("[rename] could not remove existing %s\n", dst);
@@ -520,6 +529,26 @@ void *AAssetManager_open_fake(void *mgr, const char *filename, int mode) {
   if (!filename) return NULL;
   while (*filename == '/') filename++;
   char path[768], real_path[768];
+
+  // Godot asks here for everything the packs do not have, several names for every
+  // resource it loads (a .remap, an .import, a translated version). The folder is
+  // empty in a source-built install, and each of those questions was a path walk
+  // on the SD card.
+  static int s_have_assets = -1;
+  if (s_have_assets < 0) {
+    int have = 0;
+    snprintf(path, sizeof(path), "%s/assets", config.data_root);
+    DIR *d = opendir(app_paths_real_path(path, real_path, sizeof(real_path)));
+    if (d) {
+      const struct dirent *e;
+      while (!have && (e = readdir(d))) have = e->d_name[0] != '.';
+      closedir(d);
+    }
+    debugPrintf("[assets] %s: %s\n", path, have ? "in use" : "empty, not searched");
+    s_have_assets = have;
+  }
+  if (!s_have_assets) return NULL;
+
   snprintf(path, sizeof(path), "%s/assets/%s", config.data_root, filename);
   FILE *f = fopen(app_paths_real_path(path, real_path, sizeof(real_path)), "rb");
 #if VERBOSE_IO

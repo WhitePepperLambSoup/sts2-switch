@@ -28,6 +28,7 @@
 #include "util.h"
 #include "nativeaot_shim.h"
 #include "imports.h" // extern so_module dotnet_mod; (dso_offset below)
+#include "libc_shim.h" // clock_gettime_fake, sts2_pipe_write
 
 // ---------------------------------------------------------------------------
 // abort/exit/write logging hooks.
@@ -59,29 +60,61 @@ static uintptr_t dso_offset(void *caller) {
   return (base && addr >= base) ? addr - base : addr; // fall back to raw if outside StS2.so
 }
 
-__attribute__((noreturn)) void sts2_abort_hook(void) {
-  // Level 0 is always RaiseFailFastException itself (a generic funnel
-  // called from all over the runtime on any fatal condition) -- not useful
-  // by itself, see PORT_NOTES.md. Levels 1/2 need RaiseFailFastException's
-  // OWN caller to have kept a standard AAPCS64 frame-pointer chain (X29);
-  // not guaranteed for clang-compiled code, but cheap to try -- worst case
-  // these print garbage, GCC docs consider level 1 reasonably safe, 2 more
-  // speculative. __builtin_return_address takes a compile-time-constant
-  // level, so each has to be spelled out (no loop).
-  void *lvl0 = __builtin_return_address(0);
-  void *lvl1 = __builtin_return_address(1);
-  void *lvl2 = __builtin_return_address(2);
-  debugPrintf("[nativeaot] abort() called! stack (StS2.so, addr2line -e StS2.so):\n"
-              "  [0] 0x%lx (always RaiseFailFastException)\n"
-              "  [1] 0x%lx\n"
-              "  [2] 0x%lx\n",
-              (unsigned long)dso_offset(lvl0), (unsigned long)dso_offset(lvl1), (unsigned long)dso_offset(lvl2));
+// Writes the managed call chain to both logs, innermost call first.
+//
+// The frame-pointer chain is not usable from here (see below), so this scans
+// the live part of the stack for words that point just after a bl/blr inside
+// the .NET library's executable pages. That is what a return address is, and
+// very little else looks like one, though a stale slot can still show up.
+//
+// Without it, "abort() in the OpenSSL shim" (hardware, 2026-12-15) said what
+// failed but not which game code asked for it. Resolve an entry with
+//   llvm-addr2line -f -e dist/libsts2.so.dbg 0x<offset>
+static void log_managed_stack(void) {
+  const uintptr_t sp = (uintptr_t)__builtin_frame_address(0) & ~(uintptr_t)7;
+  MemoryInfo mi;
+  u32 pi;
+  if (R_FAILED(svcQueryMemory(&mi, &pi, sp))) return;
+  uintptr_t end = mi.addr + mi.size;
+  if (end > sp + 0x10000) end = sp + 0x10000;
+
+  char brief[224] = "stack:";
+  size_t used = strlen(brief);
+  uintptr_t x_lo = 0, x_hi = 0;  // last executable range looked up
+  int hits = 0;
+  debugPrintf("[nativeaot] managed call chain, innermost first (offsets into libsts2.so):\n");
+  for (uintptr_t a = sp; a + 8 <= end && hits < 48; a += 8) {
+    const uintptr_t v = *(const uintptr_t *)a;
+    if ((v & 3) || so_find_module_by_addr((const void *)v) != &dotnet_mod) continue;
+    if (v - 4 < x_lo || v > x_hi) {
+      MemoryInfo m;
+      if (R_FAILED(svcQueryMemory(&m, &pi, v - 4)) || !(m.perm & Perm_X) || !(m.perm & Perm_R)) continue;
+      x_lo = m.addr;
+      x_hi = m.addr + m.size;
+      if (v > x_hi) continue;
+    }
+    const uint32_t insn = *(const uint32_t *)(v - 4);
+    if ((insn & 0xFC000000u) != 0x94000000u && (insn & 0xFFFFFC1Fu) != 0xD63F0000u) continue;
+    debugPrintf("  #%-2d 0x%lx\n", hits, (unsigned long)dso_offset((void *)v));
+    if (hits < 18 && used + 12 < sizeof(brief))
+      used += (size_t)snprintf(brief + used, sizeof(brief) - used, " %lx", (unsigned long)dso_offset((void *)v));
+    hits++;
+  }
   debugFlush();
-  abort();
+  sts2_stats_note(brief);  // boot_stats.txt exists in release builds too
 }
 
-// Levels 1/2 above are unreliable (both always print 0x0 on hardware --
-// clang's NativeAOT build doesn't keep a frame-pointer chain), so the real
+__attribute__((noreturn)) void sts2_abort_hook(void) {
+  void *caller = __builtin_return_address(0);
+  debugPrintf("[nativeaot] abort() called! caller=StS2.so+0x%lx\n", (unsigned long)dso_offset(caller));
+  log_managed_stack();
+  char why[96];
+  snprintf(why, sizeof(why), "abort() called, caller StS2.so+0x%lx", (unsigned long)dso_offset(caller));
+  sts2_die(why);
+}
+
+// Walking frame pointers from abort() is unreliable (levels 1/2 always printed
+// 0x0 on hardware -- clang's NativeAOT build doesn't keep the chain), so the real
 // caller of RaiseFailFastException can't be recovered by unwinding from
 // abort(). Instead this hijacks RaiseFailFastException itself: hook_arm64
 // (main.c, before so_finalize(&dotnet_mod), same "expect these exact bytes
@@ -211,8 +244,11 @@ __attribute__((noreturn)) void sts2_exit_hook(int code) {
   void *caller = __builtin_return_address(0);
   debugPrintf("[nativeaot] exit(%d) called! caller=StS2.so+0x%lx (addr2line -e StS2.so)\n",
               code, (unsigned long)dso_offset(caller));
-  debugFlush();
-  exit(code);
+  char why[96];
+  snprintf(why, sizeof(why), "exit(%d) called, caller StS2.so+0x%lx", code, (unsigned long)dso_offset(caller));
+  if (code == 0) sts2_terminate(why);
+  log_managed_stack();
+  sts2_die(why);
 }
 
 // Diagnostic (temporary): log every name the runtime probes via getenv.
@@ -257,6 +293,7 @@ char *sts2_getenv_hook(const char *name) {
 // fd 1/2 into sts2_debug.log too so that text isn't lost. Other fds
 // (asset files, saves) are untouched -- passed straight to the real write.
 ssize_t sts2_write_hook(int fd, const void *buf, size_t count) {
+  if (sts2_is_pipe_fd(fd)) return sts2_pipe_write(fd, buf, count);
   if ((fd == 1 || fd == 2) && buf && count)
     debugPrintf("[fd%d] %.*s\n", fd, (int)count, (const char *)buf);
   return write(fd, buf, count);
@@ -534,44 +571,24 @@ int pthread_sigmask(int how, const sigset_t *set, sigset_t *oldset) {
   return 0;
 }
 
-// PalHijack (NativeAOT's GC thread-suspend path) signals a thread via
-// pthread_kill() and waits for an ack that Horizon OS will never deliver --
-// on Celeste64 this hung and then FailFast-aborted. We can't intercept
-// PalHijack itself here (no --wrap at this link stage; StS2.so is a
-// prebuilt module so_util loads, not something we link ourselves), so the
-// next best thing is making pthread_kill fail immediately: PalHijack should
-// treat that as "hijack unsupported" and fall back to cooperative
-// suspension (a GC poll point) instead of blocking on an ack.
-// DOTNET_gcConcurrent=0 above should mean this path is rarely hit either way.
-// ---------------------------------------------------------------------------
-// The GC suspension watch. Adopted from pvzultimate, whose runtime_glue.c
-// calls this "the instrument for the project's go/no-go question".
+// The GC suspension watch.
 //
-// NativeAOT suspends managed threads for GC by sending SIGRTMIN via
-// pthread_kill and reading the target's register context in the handler
-// (PalHijack). Horizon delivers no signals, so if that ever fires we cannot
-// honour it.
+// Before a collection, ThreadStore::SuspendAllThreads waits until every managed
+// thread is either inside native code or parked at a safe point. PalHijack is
+// how it hurries up a thread that is running C# code: it sends SIGRTMIN with
+// pthread_kill, and the handler diverts the thread. Horizon delivers no signals,
+// so here nothing is hurried up.
 //
-// Do NOT "solve" this the way IL2CPP ports solve the analogous Boehm problem.
-// Boehm's stop-the-world is acknowledgement-driven and Boehm is conservative
-// and non-moving, so posting the ack the undelivered handler would have posted
-// works -- a thread that keeps running can at worst cause a missed reference.
-// .NET's GC COMPACTS. A thread running through compaction holds stale pointers
-// and you get heap corruption that surfaces later as unrelated crashes. There
-// is also nothing to fake: PalHijack needs the target's registers, and no
-// semaphore stands in for that.
+// That costs time, not correctness. CORRECTION: this comment and the log text
+// used to say that the GC compacts the heap while the thread keeps running, and
+// that any later corruption is explained by it. It does not. The loop only ends
+// when no thread is left running (v0.115.0 libsts2.so, 0x3d849c0: cbz on the
+// number of remaining threads), however many hijacks go unanswered. The thread
+// stops by itself at its next call into native code, or when it allocates.
 //
-// The viable approach is to arrange that no managed thread is ever in
-// cooperative mode at GC time -- a thread blocked inside our shim is in a
-// P/Invoke, which the runtime already treats as safe and does not hijack.
-// This does not enforce that. It MEASURES it.
-//
-// Why this matters for the crash we currently have: a null dereference in
-// managed code, sixteen managed frames deep, immediately after a long run of
-// GC region commits, is exactly the shape stale pointers after an unhonoured
-// suspension would produce. pvzultimate reports its own count stayed at zero,
-// so the invariant can hold -- but that was a different game with different
-// threads, and it has to be measured here rather than assumed.
+// So a high count means that a collection had to wait for a long stretch of pure
+// C# code, which shows as a hitch. pthread_kill must report success: PalHijack
+// aborts the process on most errors.
 // ---------------------------------------------------------------------------
 
 static unsigned g_hijack_attempts;
@@ -600,19 +617,9 @@ int pthread_kill(pthread_t thread, int sig) {
   // being under-inclusive costs the entire measurement.
   if (sig >= __libc_current_sigrtmin() && sig <= __libc_current_sigrtmax()) {
     g_hijack_attempts++;
-    if (g_hijack_attempts <= 8 || (g_hijack_attempts % 256) == 0) {
-      debugPrintf("[gc] *** PalHijack attempt #%u on thread %p (sig %d, SIGRTMIN=%d) ***\n"
-                  "[gc]     That thread was in cooperative mode at GC time, so the\n"
-                  "[gc]     invariant this port depends on does NOT hold. The GC\n"
-                  "[gc]     compacts; a thread that keeps running through that holds\n"
-                  "[gc]     stale pointers, and the corruption surfaces later as an\n"
-                  "[gc]     unrelated crash.\n",
-                  g_hijack_attempts, (void *)thread, sig, __libc_current_sigrtmin());
-    }
-    // Deliberately nothing else. Returning 0 lets the runtime proceed as if
-    // the signal were queued: if the invariant holds this never runs, and if
-    // it does, faking success is no worse than faking an ack while keeping the
-    // failure visible.
+    if (g_hijack_attempts == 1)
+      debugPrintf("[gc] a collection is waiting for thread %p to leave C# code "
+                  "(sig %d)\n", (void *)thread, sig);
     return 0;
   }
 
@@ -620,35 +627,19 @@ int pthread_kill(pthread_t thread, int sig) {
   return 0;
 }
 
-// Report only when the count has MOVED since last time.
-//
-// The frame-8 report was the only one, which meant a hijack during gameplay --
-// the only place it can matter -- was never reported at all. Called every
-// frame now; silent unless something changed, so it costs a compare.
-//
-// This is the instrument for whether the port's core assumption holds: that no
-// managed thread is ever in cooperative mode at GC time. A non-zero count here
-// means the GC compacted while a thread kept running, and any object that
-// looks live but has stale contents -- which is exactly the crash being
-// chased -- is explained by it.
+// Called every frame. Reports when the count has doubled, so that a long session
+// does not fill the log.
 void sts2_gc_watch_poll(void) {
-  static unsigned last;
-  if (g_hijack_attempts == last) return;
-  last = g_hijack_attempts;
-  debugPrintf("[gc] *** hijack count changed: %u *** the cooperative-mode\n"
-              "[gc]     invariant is BROKEN; heap contents cannot be trusted\n"
-              "[gc]     from here on\n", g_hijack_attempts);
-  debugFlush();
+  static unsigned next = 1;
+  if (g_hijack_attempts < next) return;
+  next = g_hijack_attempts * 2;
+  debugPrintf("[gc] collections had to wait for running C# code, %u nudges so far "
+              "(a pause, not a fault)\n", g_hijack_attempts);
 }
 
 void sts2_gc_watch_report(void) {
-  if (g_hijack_attempts == 0)
-    debugPrintf("[gc] hijack attempts: 0 -- cooperative-mode invariant HELD "
-                "(%u other signals ignored)\n", g_other_signals);
-  else
-    debugPrintf("[gc] hijack attempts: %u -- invariant BROKEN. Any managed heap\n"
-                "[gc]     corruption after this point is explained by it.\n",
-                g_hijack_attempts);
+  debugPrintf("[gc] nudges to running threads: %u, other signals: %u\n",
+              g_hijack_attempts, g_other_signals);
 }
 
 // ---------------------------------------------------------------------------
@@ -746,6 +737,11 @@ void sts2_report_reservation_commits(void) {
   if (!sts2_biggest_map_len || !s_commit_bitmap) return;
   size_t n = 0;
   for (size_t i = 0; i < s_commit_pages; i++) n += s_commit_bitmap[i];
+  // Called every few hundred frames for as long as the game runs: say it again
+  // only when the answer moved, so that a long session does not fill the log.
+  static size_t said = (size_t)-1;
+  if (n >> 8 == said) return;
+  said = n >> 8;                      // whole megabytes
   debugPrintf("[mem] largest reservation %zu MB, committed %zu MB "
               "(distinct pages -- size it from THIS, not from log arithmetic)\n",
               sts2_biggest_map_len >> 20, (n * 0x1000) >> 20);
@@ -877,8 +873,9 @@ int asprintf(char **strp, const char *fmt, ...) {
 // 4 -- same "the CALLER's ABI numbering wins" issue as BIONIC_RLIMIT_AS).
 #define BIONIC_TIMER_ABSTIME 1
 int clock_nanosleep(clockid_t clock_id, int flags, const struct timespec *req, struct timespec *rem) {
+  // Returns the error number itself, unlike nanosleep.
   if (!(flags & BIONIC_TIMER_ABSTIME))
-    return nanosleep(req, rem);
+    return nanosleep(req, rem) == 0 ? 0 : errno;
   // CRASH FIX (03/ago): flags was silently ignored here, so an absolute
   // deadline (TIMER_ABSTIME -- the common "sleep until this exact instant"
   // pattern precise periodic timers use, e.g. a game tick driving pill
@@ -888,15 +885,17 @@ int clock_nanosleep(clockid_t clock_id, int flags, const struct timespec *req, s
   // effectively forever on a human timescale. Convert to a relative
   // duration by subtracting the current time first, same clock the caller
   // asked for.
+  // clock_gettime_fake, because clock_id is bionic's number: its MONOTONIC (1)
+  // is newlib's REALTIME, and the difference from a wall clock is decades.
   struct timespec now;
-  if (clock_gettime(clock_id, &now) != 0)
-    return -1;
+  if (clock_gettime_fake((int)clock_id, &now) != 0)
+    return errno;
   struct timespec rel;
   rel.tv_sec = req->tv_sec - now.tv_sec;
   rel.tv_nsec = req->tv_nsec - now.tv_nsec;
   if (rel.tv_nsec < 0) { rel.tv_nsec += 1000000000L; rel.tv_sec -= 1; }
   if (rel.tv_sec < 0) { rel.tv_sec = 0; rel.tv_nsec = 0; } // deadline already passed
-  return nanosleep(&rel, NULL); // rem is unspecified for TIMER_ABSTIME per POSIX
+  return nanosleep(&rel, NULL) == 0 ? 0 : errno; // rem is unspecified for TIMER_ABSTIME per POSIX
 }
 
 int dladdr(const void *addr, void *info) { (void)addr; (void)info; return 0; } // "not found", same as dlsym_fake's failure posture
@@ -904,7 +903,6 @@ int dladdr(const void *addr, void *info) { (void)addr; (void)info; return 0; } /
 int execv(const char *path, char *const argv[]) { (void)path; (void)argv; errno = ENOSYS; return -1; }
 int flock(int fd, int operation) { (void)fd; (void)operation; return 0; }
 int prctl(int option, ...) { (void)option; return 0; }
-int pipe2(int pipefd[2], int flags) { (void)pipefd; (void)flags; errno = ENOSYS; return -1; }
 
 uid_t geteuid(void) { return 0; }
 

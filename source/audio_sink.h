@@ -52,6 +52,7 @@ int  audio_sink_client_open(const char *name);
 
 // Closes the client; closes the device when the last one leaves.
 void audio_sink_client_close(int client);
+void audio_sink_client_unblock(int client);   // makes a blocked or later write return at once
 
 // Blocking write of interleaved s16. src_channels of 1 is duplicated to
 // stereo, 2 is passed through, >2 takes the first two. Blocks until the ring

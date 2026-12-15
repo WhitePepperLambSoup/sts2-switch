@@ -190,6 +190,15 @@ static int32_t bytes_per_sample(int32_t format) {
 // --- data-callback puller ----------------------------------------------------
 
 static void puller_thread(void *arg) {
+  // The data callback is FMOD code, and FMOD is bionic code: nearly every
+  // function in it loads its stack-protector canary from tpidr_el0 + 0x28.
+  // A fresh libnx thread starts with tpidr_el0 == 0, so without this the
+  // very first callback faulted reading address 0x28 -- the hardware crash
+  // with FMOD 2.03 (fmod-gdextension 6.1.0), whose default Android output is
+  // this AAudio callback path. Every other thread that runs Android code
+  // (audio.c, imports.c, jni_fake.c, main.c) already does this.
+  tls_setup_guard();
+
   AAudioStream *st = (AAudioStream *)arg;
   const int32_t burst = st->cfg.frames_per_burst;
 
@@ -354,7 +363,17 @@ static int32_t nx_AAudioStream_requestStart(AAudioStream *st) {
 
   if (st->cfg.data_cb && !st->puller_started) {
     st->puller_running = 1;
-    Result rc = threadCreate(&st->puller, puller_thread, st, NULL, 0x10000, 0x2D, -2);
+    // 256 KB: the callback runs FMOD's whole mixer, and FMOD's own default
+    // mixer-thread stack is 80 KB (FMOD_THREAD_STACK_SIZE_MIXER); 64 KB was
+    // below what FMOD itself asks for.
+    //
+    // Priority 0x2B, one ABOVE the game thread (0x2C; lower = higher on
+    // Horizon). Android runs AAudio data callbacks on a real-time thread, and
+    // FMOD 2.03 does all of its mixing inside that callback. At 0x2D on the
+    // same core as the game thread, every long engine step (asset loading
+    // runs for seconds) starved the mixer outright. The callback is short and
+    // then sleeps for a burst, so it cannot starve the game in return.
+    Result rc = threadCreate(&st->puller, puller_thread, st, NULL, 0x40000, 0x2B, -2);
     if (R_FAILED(rc)) {
       st->puller_running = 0;
       aaLog("puller threadCreate failed: 0x%x\n", rc);
@@ -397,6 +416,7 @@ static int32_t nx_AAudioStream_close(AAudioStream *st) {
 
   if (st->puller_started) {
     st->puller_running = 0;
+    audio_sink_client_unblock(st->sink_client);   // it may be waiting for a paused sink
     threadWaitForExit(&st->puller);
     threadClose(&st->puller);
     st->puller_started = 0;

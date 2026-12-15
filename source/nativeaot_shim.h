@@ -73,7 +73,6 @@ int dladdr(const void *addr, void *info);
 int execv(const char *path, char *const argv[]);
 int flock(int fd, int operation);
 int prctl(int option, ...);
-int pipe2(int pipefd[2], int flags);
 uid_t geteuid(void);
 int getpwuid_r(uid_t uid, void *pwd, char *buf, size_t buflen, void **result);
 int getrusage(int who, void *usage);
@@ -125,12 +124,9 @@ __attribute__((noreturn)) void sts2_exit_hook(int code);
 ssize_t sts2_write_hook(int fd, const void *buf, size_t count);
 char *sts2_getenv_hook(const char *name);
 
-// Reports whether the GC ever tried to hijack a cooperative-mode thread.
-// Call from the frame loop periodically, and at shutdown. See nativeaot_shim.c.
+// How often a collection had to wait for a thread running C# code: a total, and
+// a per-frame poll that speaks only when the count has doubled.
 void sts2_gc_watch_report(void);
-
-// Per-frame, silent unless the hijack count moved. See nativeaot_shim.c --
-// the frame-8 report alone could never catch one during gameplay.
 void sts2_gc_watch_poll(void);
 int sts2_pthread_key_create_hook(pthread_key_t *key, void (*destructor)(void *));
 

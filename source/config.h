@@ -64,7 +64,10 @@
 
 // Master debug switch. ON for bring-up -- flip to 0 only once the game is
 // confirmed playable on hardware, the way sts2_nx did on 03/ago.
+// Overridable without editing this file: make DEFINES=-DDEBUG_LOG=1
+#ifndef DEBUG_LOG
 #define DEBUG_LOG 0
+#endif
 // Per-file-operation logging (open/stat/access/fopen). Very noisy and slow
 // (one fflush per line during asset loading); requires DEBUG_LOG too.
 #define VERBOSE_IO 0
@@ -75,7 +78,8 @@
 extern int screen_width;
 extern int screen_height;
 
-// locale reported to the engine via GodotIO.getLocale
+// Locale reported to the engine via GodotIO.getLocale when the console's own
+// language setting cannot be read; see device_locale in jni_fake.c.
 #define DEVICE_LOCALE "en_US"
 
 // --- audio backend selection -------------------------------------------------
@@ -376,6 +380,12 @@ typedef struct {
   // the repeating crash lives in that subsystem, at the cost of losing tooltips.
   int no_hover_tips;
 
+  // Deliver null dereferences in C# to the .NET runtime, which throws
+  // NullReferenceException for them (nullref.c). 0 = the old behaviour: every
+  // one ends in the crash handler. Only worth turning off if nullref.c itself
+  // is suspected.
+  int managed_nullref;
+
   // 1 = the periodic [mem] line, which calls mallinfo(). mallinfo WALKS THE
   // HEAP, so on a corrupted heap it faults -- run 46 died inside
   // __malloc_update_mallinfo. That makes it a useful integrity canary and a
@@ -432,6 +442,19 @@ typedef struct {
   // The gamepad path is independent: turning this off removes touch input,
   // not any controller input.
   int virtual_cursor;
+
+  // 1 = the touchscreen works as a mouse (nx_input.c). Independent of the
+  // controller and of virtual_cursor, which switches the old pointer layer.
+  int touch;
+
+  // Clocks while the game runs, in MHz; 0 = leave it to the system. See clocks.c.
+  int cpu_mhz;
+  int gpu_mhz;
+  int mem_mhz;
+
+  // 1 = start the engine with --verbose. Every file, shader and format it meets
+  // becomes a log line, thousands while loading; for debugging only.
+  int engine_verbose;
 
   // Vertical render resolution, 360..1080. 0 = follow the display (720
   // handheld, 1080 docked), which is the default and what every build before
