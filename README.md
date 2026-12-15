@@ -4,7 +4,7 @@
 > Plays on a Switch Lite with Atmosphère. 中文安装指南：**[docs/INSTALL_zh-CN.md](docs/INSTALL_zh-CN.md)**.
 >
 > - **You build it from your own copy of the game.** This repository has no game code, no
->   game assets and no prebuilt binaries.
+>   game data and no prebuilt binaries. `icon.jpg` is the game's cover art, © Mega Crit.
 > - **No APK needed:** `scripts/build-native-from-source.ps1` builds Godot 4.5.1 for Android and
 >   fetches the official FMOD/Spine releases, then `scripts/build-windows-native.ps1 -NativeDir ...`
 >   assembles the SD folder. Build `sts2.nro` from this tree too.
