@@ -1,6 +1,24 @@
 # Slay the Spire 2 — Nintendo Switch port (Godot + NativeAOT wrapper)
 
-> **Fork highlights (Steam `v0.111.1` + Switch Performance & Loading Optimizations):**
+> **This fork: Steam public-beta `v0.115.0`, touch controls, far fewer stalls.**
+> Plays on a Switch Lite with Atmosphère. 中文安装指南：**[docs/INSTALL_zh-CN.md](docs/INSTALL_zh-CN.md)**.
+>
+> - **You build it from your own copy of the game.** This repository has no game code, no
+>   game assets and no prebuilt binaries.
+> - **No APK needed:** `scripts/build-native-from-source.ps1` builds Godot 4.5.1 for Android and
+>   fetches the official FMOD/Spine releases, then `scripts/build-windows-native.ps1 -NativeDir ...`
+>   assembles the SD folder. Build `sts2.nro` from this tree too.
+> - **Touch:** tap or drag cards, hold to read them, drag lists, a second finger cancels.
+> - **Loading and stalls:** precomputed Chinese glyphs, shader caches made on the PC, faster map
+>   generation and preloading. `boot_stats.txt` names the cause of every stall over 100 ms.
+> - **`tools/armhost`** runs the real Switch binaries on a PC under qemu, with the real GPU driver,
+>   a finger and the game's own auto player, so faults show up before the SD card leaves the PC.
+> - Details: **[docs/V0115_NOTES.md](docs/V0115_NOTES.md)**.
+>
+> Based on [Hahalegend/Slay-the-Spire-2](https://github.com/Hahalegend/Slay-the-Spire-2), itself based on
+> [ChanseyIsTheBest/sts2_nx](https://github.com/ChanseyIsTheBest/sts2_nx). Their history is kept here.
+
+> **From Hahalegend's fork (Steam `v0.111.1` + Switch Performance & Loading Optimizations):**
 > - Updated patches for Steam **`v0.111.1`** (`SentryGodotInitializer`, `ModelDbPatches` `AbstractModel..ctor` + Fabricator minions, `LifecyclePatches` fallback).
 > - Major loading & FPS improvements (`PreloadPatches.cs` selective preloading + parallel core combat VFX, GPU 76.8 MHz `cpu_boost` fix in `source/util.c` + `scripts/patch-nro-gpu-clock.py`, tuned `configs/config.txt` & `configs/override.cfg`).
 > - Native Windows NativeAOT build script without Docker/WSL (`scripts/build-windows-native.ps1`).
