@@ -128,6 +128,11 @@ public static class PreloadPatches
         "res://images/packed/sprite_fonts/defect_energy_icon.png",
         "res://images/packed/sprite_fonts/necrobinder_energy_icon.png",
         "res://images/packed/sprite_fonts/regent_energy_icon.png",
+        // v0.115.0: Fool is the sixth playable character (ModelDb.AllCharacters);
+        // Watcher's icon ships in the pck too. ResourceLoader.Exists guards both.
+        "res://images/packed/sprite_fonts/fool_energy_icon.png",
+        "res://images/packed/sprite_fonts/watcher_energy_icon.png",
+        "res://images/packed/sprite_fonts/colorless_energy_icon.png",
         "res://images/ui/run_history/treasure.png",
         "res://images/ui/run_history/treasure_outline.png",
         "res://images/ui/run_history/unknown_shop.png",
@@ -170,6 +175,7 @@ public static class PreloadPatches
         "res://materials/transitions/fade_transition_mat.tres",
         "res://materials/transitions/fight_transition_mat.tres",
         "res://materials/transitions/game_over_transition_mat.tres",
+        "res://materials/transitions/fool_transition_mat.tres",
         "res://materials/transitions/ironclad_transition_mat.tres",
         "res://materials/transitions/necrobinder_transition_mat.tres",
         "res://materials/transitions/regent_transition_mat.tres",
@@ -399,16 +405,21 @@ public static class PreloadPatches
     }
 
     // ------------------------------------------------------------------
-    // 2. Route kept core VFX into the main loading queue AND cap concurrent
-    //    ResourceLoader.LoadThreadedRequest() calls to 1 in flight at a time.
+    // 2. Route kept core VFX into the main loading queue AND cap how many
+    //    ResourceLoader.LoadThreadedRequest() calls are in flight at a time.
     //
     //    Why: stock ProcessLoadingQueue() fires up to 128 concurrent
     //    LoadThreadedRequest()s across Godot's WorkerThreadPool threads.
     //    Crash 01795253244 caught 3 worker threads simultaneously racing
     //    inside FileAccessPack::open_internal -> RefCounted::unreference()
     //    against devkitPro's non-thread-safe file handle table.
-    //    Capping to 1 in-flight background load eliminates both the crash
-    //    AND microSD multi-thread seek thrashing while staying non-blocking!
+    //    The cap was 1 because of that, which costs at least one frame per asset:
+    //    the next request only goes out when a frame notices that the last one is
+    //    done. 265 assets at the start of a run are 265 frames however fast the
+    //    card is. Both reasons for it are gone: worker_pool/max_threads=2 in
+    //    override.cfg leaves exactly one thread for these loads, so they still run
+    //    one after the other, and pack reads no longer touch that handle table
+    //    (source/pack_io.c). The requests only wait in the engine instead of here.
     // ------------------------------------------------------------------
     [SwitchPrefix("MegaCrit.Sts2.Core.Assets.AssetLoadingSession", "IsVfxScene")]
     public static bool LoadVfxThroughMainQueue(ref bool __result)
@@ -418,6 +429,8 @@ public static class PreloadPatches
     }
 
 #if HAVE_GODOTSHARP
+    private const int MaxInFlight = 16;
+
     private static void EnsureSessionReflection(object instance)
     {
         if (_sessionFieldsResolved)
@@ -474,7 +487,7 @@ public static class PreloadPatches
             return true;
         }
 
-        while (loading.Count < 1 && toLoad.TryDequeue(out string? path))
+        while (loading.Count < MaxInFlight && toLoad.TryDequeue(out string? path))
         {
             if (string.IsNullOrEmpty(path) || cache.ContainsKey(path))
                 continue;
@@ -490,8 +503,8 @@ public static class PreloadPatches
         return false;
     }
 
-    // Immediately finalize completed assets and kick the next serialized load
-    // without waiting an extra VSync frame. IMPORTANT: never busy-spin on
+    // Immediately finalize completed assets and refill the queue without waiting
+    // an extra VSync frame. IMPORTANT: never busy-spin on
     // LoadThreadedGetStatus() + Thread.Yield() while InProgress -- that pounds
     // Godot's global ResourceLoader::thread_load_mutex and starves the worker
     // thread on Switch's 3 cores (measured +5.9s regression in ef662919!).
@@ -505,7 +518,6 @@ public static class PreloadPatches
         var loading = _loadingField?.GetValue(__instance) as Queue<string>;
 
         // 1. Finalize any asset that CheckLoadingStatus just moved to _finalizing
-        //    while 0 worker requests are in flight.
         DrainFinalizingImmediate(__instance, finalizing);
 
         // 2. Kick the next serialized request onto the worker thread.
@@ -516,7 +528,7 @@ public static class PreloadPatches
 
         // 3. Drain already-loaded cache hits immediately (zero spinning on InProgress).
         int drained = 0;
-        while (loading.Count == 1 && drained < 16)
+        while (loading.Count > 0 && drained < 64)
         {
             string currentPath = loading.Peek();
             var status = Godot.ResourceLoader.LoadThreadedGetStatus(currentPath);

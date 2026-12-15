@@ -1,35 +1,41 @@
-# Performance: disable heavy debug/hunting hooks (poison_free=1 memsets every free!)
-poison_free 0
-lock_trace 0
-lock_trace_dump 0
-vk_verbose 0
-dispatch_log 0
-mem_trend 0
+# --- Speed ---------------------------------------------------------------
+# Clocks while the game is in front, in MHz (0 = leave it to the system).
+# These are the console's own values (loading boost / top handheld GPU / docked
+# memory), not an overclock. They go back when you press HOME or quit.
+# For longer battery life: cpu_mhz 1224, gpu_mhz 0, mem_mhz 0.
+cpu_mhz 1785
+gpu_mhz 460
+mem_mhz 1600
 
-# Safety with negligible overhead: prevents corrupt free() from crashing newlib allocator
-free_guard 1
-
-# CPU boost mode: disabled (sts2.nro cpu_boost() is patched to ret so ApmCpuBoostMode_FastLoad
-# never throttles the Switch GPU down to 76.8 MHz; use sys-clk profile [014135593A3C0000] instead!)
-boost 0
-
-# Resolution: 1280x720 (exact 1:1 native Switch handheld resolution for razor-sharp card text!
-# Pair with sys-clk profile [014135593A3C0000] for 1581/1785 MHz CPU, 460/768 MHz GPU, 1600 MHz RAM)
+# 720 = sharpest. 630 or 540 draws fewer pixels if a scene is too heavy.
 resolution_height 720
 
-# Stability:
-# - skip_compute 1: drops ParticlesShaderRD compute dispatches that hang NVK on GM20B
-# - nvk_cmd_mem_uncached 1: prevents NVK GPFIFO prefetch stale-memory hangs during gameplay
-#   (keep nvk_mem_stream_uncached 0 -- uncaching streaming vertex/uniform writes causes 100-200ms frame stalls!)
-# - gc_region_range_mb 384: must stay >= DOTNET_GCHeapHardLimit (352 MB) so GC never runs out of region space
-# - thread_stack_kb 1024: preserves ~20 MB extra newlib heap headroom at 720p (serialized loader needs <512 KB)
+# 1 = touchscreen: tap = click, drag a card onto its target, second finger = cancel
+touch 1
+
+# --- Stability (do not change) -------------------------------------------
+# skip_compute / gpu_particles: GPU particles hang this console's driver
+# nvk_cmd_mem_uncached: prevents GPU hangs during play
+# gc_region_range_mb: must stay >= the C# heap limit (352 MB)
 gpu_particles 0
 skip_compute 1
 nvk_cmd_mem_uncached 1
 nvk_mem_stream_uncached 0
 gc_region_range_mb 384
 thread_stack_kb 1024
+free_guard 1
+boost 0
 
-# Renderer: Vulkan mobile (set enable_vulkan 0 to test GLES3 if Vulkan still crashes mid-run)
+# --- Diagnostics, all off ------------------------------------------------
+poison_free 0
+lock_trace 0
+lock_trace_dump 0
+vk_verbose 0
+dispatch_log 0
+mem_trend 0
+eager_log 0
+engine_verbose 0
+
+# Renderer: Vulkan, Godot's mobile method
 enable_vulkan 1
 rendering_method mobile
