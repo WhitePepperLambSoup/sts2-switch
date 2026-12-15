@@ -16,6 +16,12 @@ aot/rd.generated.xml
 *.nro
 *.nro.orig
 *.nsp
+*.nso
+*.elf
+*.nacp
+*.foz
+*.glyphs
+__pycache__/
 *.apk
 *.so
 *.so.dbg

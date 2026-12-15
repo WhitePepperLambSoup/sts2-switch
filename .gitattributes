@@ -1,0 +1,4 @@
+# These run inside the Linux build container.
+*.sh text eol=lf
+*.s text eol=lf
+*.gd text eol=lf
