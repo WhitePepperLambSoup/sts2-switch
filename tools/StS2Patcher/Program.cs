@@ -22,6 +22,8 @@ namespace StS2Patcher;
 
 public static class Program
 {
+    private sealed record OwnerList(string Attribute, HashSet<string> Listed, HashSet<string> Found);
+
     /// <summary>
     /// Prints every type whose full name contains <paramref name="pattern"/>
     /// (case-insensitive), with its methods. For finding a patch target that
@@ -287,6 +289,15 @@ public static class Program
         Console.WriteLine($"{declared.Count} patch declaration(s)");
         Console.WriteLine();
 
+        // [SwitchPropertyOwners]: the lists that have to agree with this game version.
+        var ownerLists = patchModule.GetTypes()
+            .SelectMany(t => t.CustomAttributes.Where(x => x.AttributeType.Name == "SwitchPropertyOwnersAttribute"))
+            .Select(x => new OwnerList(
+                (string)x.ConstructorArguments[0].Value,
+                ((CustomAttributeArgument[])x.ConstructorArguments[1].Value).Select(v => (string)v.Value).ToHashSet(),
+                new HashSet<string>()))
+            .ToList();
+
         int applied = 0, skipped = 0, failed = 0;
         var matched = new HashSet<PatchDeclaration>();
         var errored = new HashSet<PatchDeclaration>();
@@ -309,6 +320,9 @@ public static class Program
                 module = ModuleDefinition.ReadModule(asmPath, readerParams);
                 foreach (var t in module.GetTypes())
                 {
+                    foreach (var w in ownerLists)
+                        if (t.Properties.Any(p => p.CustomAttributes.Any(x => x.AttributeType.FullName == w.Attribute)))
+                            w.Found.Add(t.FullName);
                     seenTypes.Add(t.FullName);
                     seenMethods[t.FullName] =
                         t.Methods.Select(m => m.Name).Distinct().ToList();
@@ -491,6 +505,21 @@ public static class Program
         if (carried == 0)
             Console.WriteLine($"  WARNING: nothing carried from {patchDir}; " +
                               "the woven references will not resolve");
+
+        foreach (var w in ownerLists)
+        {
+            var missing = w.Found.Except(w.Listed).OrderBy(n => n).ToList();
+            var extra = w.Listed.Except(w.Found).OrderBy(n => n).ToList();
+            if (missing.Count == 0 && extra.Count == 0)
+            {
+                Console.WriteLine($"  {w.Attribute}: the list of {w.Found.Count} owners matches the game");
+                continue;
+            }
+            Console.WriteLine($"  FAILED the list of {w.Attribute} owners does not match the game");
+            foreach (var n in missing) Console.WriteLine($"      not listed: {n}");
+            foreach (var n in extra)   Console.WriteLine($"      not in the game: {n}");
+            failed++;
+        }
 
         // Name-targeted patches that matched nothing anywhere. This is the
         // check that keeps a renamed type from silently dropping a patch --

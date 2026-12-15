@@ -170,3 +170,21 @@ public sealed class SwitchPatchesAttribute : Attribute
     /// <summary>Free-text note shown in the weave report.</summary>
     public string? Note { get; set; }
 }
+
+/// <summary>
+/// A list of game types that declare a property with the given attribute, written
+/// down here so that nothing has to search for them at runtime. The weaver compares
+/// the list with the game it is patching and fails the build when they differ.
+/// </summary>
+[AttributeUsage(AttributeTargets.Class)]
+public sealed class SwitchPropertyOwnersAttribute : Attribute
+{
+    public string AttributeName { get; }
+    public string[] Types { get; }
+
+    public SwitchPropertyOwnersAttribute(string attributeName, params string[] types)
+    {
+        AttributeName = attributeName;
+        Types = types;
+    }
+}

@@ -3,10 +3,21 @@
   Native Windows (no Docker/WSL) builder & SD-card assembler for sts2_nx.
   Uses portable .NET 9.0.317 SDK + Android NDK r27c to replicate scripts/docker-entry.sh
   and assembles the complete Switch homebrew folder ready to copy to sdmc:/switch/sts2_nx/.
+
+  The native Android libraries come from ONE of two places:
+
+    -ApkPath    the StS2Launcher APK (or its extracted folder). GodotSharp.dll is
+                taken from the APK too, because it matches the launcher's custom engine.
+
+    -NativeDir  a folder of libraries built/fetched from official sources by
+                scripts/build-native-from-source.ps1 (stock Godot engine, official
+                fmod-gdextension and spine-godot releases). No APK needed. The
+                Steam install's GodotSharp.dll is used, because it is the stock
+                build that matches a stock engine; the script checks the versions.
 #>
 param(
-  [Parameter(Mandatory = $true)]
-  [string]$ApkPath,
+  [string]$ApkPath   = "",
+  [string]$NativeDir = "",
 
   [string]$SteamDir = "C:\Program Files (x86)\Steam\steamapps\common\Slay the Spire 2",
   [string]$OutDir   = "",
@@ -27,7 +38,11 @@ $NdkBin    = Join-Path $NdkDir "toolchains\llvm\prebuilt\windows-x86_64\bin"
 
 if (-not (Test-Path (Join-Path $DotnetDir "dotnet.exe"))) { throw "Missing .NET 9.0.317 SDK at $DotnetDir" }
 if (-not (Test-Path (Join-Path $NdkBin "clang.exe")))     { throw "Missing Android NDK r27c clang at $NdkBin" }
-if (-not (Test-Path $ApkPath))                            { throw "APK or extracted folder not found: $ApkPath" }
+$UseApk = -not [string]::IsNullOrWhiteSpace($ApkPath)
+$UseNative = -not [string]::IsNullOrWhiteSpace($NativeDir)
+if ($UseApk -eq $UseNative) { throw "Pass exactly one of -ApkPath or -NativeDir" }
+if ($UseApk -and -not (Test-Path $ApkPath))       { throw "APK or extracted folder not found: $ApkPath" }
+if ($UseNative -and -not (Test-Path $NativeDir))  { throw "Native library folder not found: $NativeDir" }
 
 $env:DOTNET_ROOT = $DotnetDir
 $env:DOTNET_MULTILEVEL_LOOKUP = "0"
@@ -36,61 +51,82 @@ $env:PATH = "$DotnetDir;$NdkBin;$env:PATH"
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
-# 1. Extract APK if it's a file
-$ApkWork = Join-Path $Repo "work\apk-extracted"
-if (Test-Path $ApkPath -PathType Leaf) {
-  Say "Extracting APK: $ApkPath"
-  if (Test-Path $ApkWork) { Remove-Item $ApkWork -Recurse -Force }
-  New-Item -ItemType Directory -Force -Path $ApkWork | Out-Null
-  tar.exe -xf $ApkPath -C $ApkWork
-  $ApkDir = $ApkWork
-} else {
-  $ApkDir = (Resolve-Path $ApkPath).Path
-}
-
-# 2. Copy native .so libs & assets/ from APK into OutDir
-Say "Assembling APK libraries & assets -> $OutDir"
-$Arm64Dir = Join-Path $ApkDir "lib\arm64-v8a"
 $RequiredArm64 = @(
   "libgodot_android.so",
   "libc++_shared.so",
   "libGodotFmod.android.template_release.arm64.so",
   "libspine_godot.android.template_release.arm64.so"
 )
-foreach ($lib in $RequiredArm64) {
-  $src = Join-Path $Arm64Dir $lib
-  if (-not (Test-Path $src)) { throw "Missing $lib in $Arm64Dir" }
-  Copy-Item $src (Join-Path $OutDir $lib) -Force
-  Ok $lib
-}
 
-# libfmod.so & libfmodstudio.so live in assets/native/ inside the APK (per source/config.h & fmod_shim.c)
-foreach ($fmodLib in @("libfmod.so", "libfmodstudio.so")) {
-  $cand1 = Join-Path $ApkDir "assets\native\$fmodLib"
-  $cand2 = Join-Path $Arm64Dir $fmodLib
-  if (Test-Path $cand1) {
-    Copy-Item $cand1 (Join-Path $OutDir $fmodLib) -Force
-    Ok "$fmodLib (from assets/native/)"
-  } elseif (Test-Path $cand2) {
-    Copy-Item $cand2 (Join-Path $OutDir $fmodLib) -Force
-    Ok "$fmodLib (from lib/arm64-v8a/)"
+if ($UseApk) {
+  # 1. Extract APK if it's a file
+  $ApkWork = Join-Path $Repo "work\apk-extracted"
+  if (Test-Path $ApkPath -PathType Leaf) {
+    Say "Extracting APK: $ApkPath"
+    if (Test-Path $ApkWork) { Remove-Item $ApkWork -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $ApkWork | Out-Null
+    tar.exe -xf $ApkPath -C $ApkWork
+    $ApkDir = $ApkWork
   } else {
-    Warn "$fmodLib not found in APK (audio may be silent)"
+    $ApkDir = (Resolve-Path $ApkPath).Path
   }
-}
 
-$ApkAssets = Join-Path $ApkDir "assets"
-if (Test-Path $ApkAssets) {
+  # 2. Copy native .so libs & assets/ from APK into OutDir
+  Say "Assembling APK libraries & assets -> $OutDir"
+  $Arm64Dir = Join-Path $ApkDir "lib\arm64-v8a"
+  foreach ($lib in $RequiredArm64) {
+    $src = Join-Path $Arm64Dir $lib
+    if (-not (Test-Path $src)) { throw "Missing $lib in $Arm64Dir" }
+    Copy-Item $src (Join-Path $OutDir $lib) -Force
+    Ok $lib
+  }
+
+  # libfmod.so & libfmodstudio.so live in assets/native/ inside the APK (per source/config.h & fmod_shim.c)
+  foreach ($fmodLib in @("libfmod.so", "libfmodstudio.so")) {
+    $cand1 = Join-Path $ApkDir "assets\native\$fmodLib"
+    $cand2 = Join-Path $Arm64Dir $fmodLib
+    if (Test-Path $cand1) {
+      Copy-Item $cand1 (Join-Path $OutDir $fmodLib) -Force
+      Ok "$fmodLib (from assets/native/)"
+    } elseif (Test-Path $cand2) {
+      Copy-Item $cand2 (Join-Path $OutDir $fmodLib) -Force
+      Ok "$fmodLib (from lib/arm64-v8a/)"
+    } else {
+      Warn "$fmodLib not found in APK (audio may be silent)"
+    }
+  }
+
+  $ApkAssets = Join-Path $ApkDir "assets"
+  if (Test-Path $ApkAssets) {
+    $DstAssets = Join-Path $OutDir "assets"
+    if (Test-Path $DstAssets) { Remove-Item $DstAssets -Recurse -Force }
+    Copy-Item $ApkAssets $DstAssets -Recurse -Force
+    Ok "assets/ directory copied"
+  } else {
+    throw "Missing assets/ directory in APK at $ApkDir"
+  }
+} else {
+  # 1-2. Copy the source-built libraries from NativeDir into OutDir
+  Say "Assembling source-built native libraries -> $OutDir"
+  $NativeDir = (Resolve-Path $NativeDir).Path
+  foreach ($lib in ($RequiredArm64 + @("libfmod.so", "libfmodstudio.so"))) {
+    $src = Join-Path $NativeDir $lib
+    if (-not (Test-Path $src)) { throw "Missing $lib in $NativeDir (run scripts\build-native-from-source.ps1 first)" }
+    Copy-Item $src (Join-Path $OutDir $lib) -Force
+    Ok $lib
+  }
+
+  # res:// falls back to <data_root>/assets/ for anything not in the main pack.
+  # The APK's assets/ only holds the Android launcher's own UI and the FMOD libs
+  # copied above, so the Switch port only needs the directory to exist.
   $DstAssets = Join-Path $OutDir "assets"
   if (Test-Path $DstAssets) { Remove-Item $DstAssets -Recurse -Force }
-  Copy-Item $ApkAssets $DstAssets -Recurse -Force
-  Ok "assets/ directory copied"
-} else {
-  throw "Missing assets/ directory in APK at $ApkDir"
+  New-Item -ItemType Directory -Force -Path $DstAssets | Out-Null
+  Ok "assets/ directory created (empty; no APK content needed)"
 }
 
-# 3. Collect Steam assemblies + extract GodotSharp.dll from APK libassembly-store.so
-Say "Collecting Steam assemblies + APK GodotSharp.dll"
+# 3. Collect Steam assemblies (+ GodotSharp.dll from the APK in APK mode)
+Say "Collecting Steam assemblies"
 $WorkDir    = Join-Path $Repo "work\aot-build"
 $RawDir     = Join-Path $WorkDir "raw"
 $PatchedDir = Join-Path $WorkDir "patched"
@@ -107,11 +143,27 @@ if (-not (Test-Path (Join-Path $SteamDllDir "sts2.dll"))) {
 Copy-Item (Join-Path $SteamDllDir "*.dll") $RawDir -Force
 Ok "Copied $((Get-ChildItem $RawDir -Filter *.dll).Count) Steam DLLs"
 
-$StoreSo = Join-Path $Arm64Dir "libassembly-store.so"
-if (-not (Test-Path $StoreSo)) { throw "Missing $StoreSo in APK" }
-python (Join-Path $Repo "tools\extract_assembly_store.py") $StoreSo $RawDir "GodotSharp.dll"
-if (-not (Test-Path (Join-Path $RawDir "GodotSharp.dll"))) { throw "Failed to extract GodotSharp.dll from $StoreSo" }
-Ok "Replaced GodotSharp.dll from APK libassembly-store.so"
+if ($UseApk) {
+  $StoreSo = Join-Path $Arm64Dir "libassembly-store.so"
+  if (-not (Test-Path $StoreSo)) { throw "Missing $StoreSo in APK" }
+  python (Join-Path $Repo "tools\extract_assembly_store.py") $StoreSo $RawDir "GodotSharp.dll"
+  if (-not (Test-Path (Join-Path $RawDir "GodotSharp.dll"))) { throw "Failed to extract GodotSharp.dll from $StoreSo" }
+  Ok "Replaced GodotSharp.dll from APK libassembly-store.so"
+} else {
+  # Steam's GodotSharp.dll is the stock NuGet build of one Godot release. It must
+  # be the same release as the stock engine in NativeDir, or the method-bind
+  # hashes it calls with will not all resolve.
+  $GsPath = Join-Path $RawDir "GodotSharp.dll"
+  if (-not (Test-Path $GsPath)) { throw "GodotSharp.dll not found in $SteamDllDir" }
+  $GsVer = (Get-Item $GsPath).VersionInfo.ProductVersion          # e.g. 4.5.1+f62fdbde...
+  $GsSemver = ($GsVer -split '\+')[0]
+  $EngineSo = Join-Path $OutDir "libgodot_android.so"
+  $EngineText = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($EngineSo))
+  if (-not $EngineText.Contains("$GsSemver.stable")) {
+    throw "Steam GodotSharp.dll is $GsVer, but libgodot_android.so in $NativeDir is not a $GsSemver.stable build. Rebuild the engine for $GsSemver."
+  }
+  Ok "Using Steam GodotSharp.dll $GsVer (matches engine $GsSemver.stable)"
+}
 
 # 4. Stamp patchset, build STS2Switch.dll, and weave patches
 Say "Weaving STS2Switch patches"

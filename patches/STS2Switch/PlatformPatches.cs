@@ -81,6 +81,15 @@ public static class PlatformPatches
     [SwitchReplace("SentryAutoInit", "Init", Optional = true)]
     public static void NoSentryAutoInit() { }
 
+    // Sentry.Godot.dll (as shipped with Steam v0.115.0) carries a third
+    // [ModuleInitializer]: NativeLibResolver.Init registers a DllImport
+    // resolver for "sentry-godot". It runs during NativeAOT module init, before
+    // any Godot hook. There is no sentry-godot library on Switch and every
+    // Sentry entry point is suppressed above, so registering it buys nothing
+    // and only adds startup surface. Optional: absent in older builds.
+    [SwitchReplace("Sentry.Godot.Interop.NativeLibResolver", "Init", Optional = true)]
+    public static void NoSentryNativeLibResolver() { }
+
     [SwitchPrefix("MegaCrit.Sts2.Core.Nodes.SentryBootstrap", "_EnterTree", Optional = true)]
     public static bool SkipSentryBootstrap() => false;
 

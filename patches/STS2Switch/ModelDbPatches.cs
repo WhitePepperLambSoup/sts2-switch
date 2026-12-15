@@ -114,9 +114,20 @@ public static class ModelDbPatches
     }
 
     [SwitchPrefix("MegaCrit.Sts2.Core.Models.ModelDb", "Init")]
-    public static bool InitPrefix()
+    public static bool InitPrefix(Type[]? injectedModelTypes)
     {
         SwitchCulture.Ensure();
+
+        // v0.115.0 changed the signature to Init(Type[]? injectedModelTypes = null).
+        // The only shipping caller (OneTimeInitialization) still passes null, and
+        // the replacement below always walks AllAbstractModelSubtypes. A non-null
+        // list is an explicit subset (tests, future mod injection), so let the
+        // original handle it rather than rebuild the whole database.
+        if (injectedModelTypes is not null)
+        {
+            SwitchLog.Info($"ModelDb.Init: {injectedModelTypes.Length} injected type(s); running the ORIGINAL Init");
+            return true;
+        }
 
         // Escape hatch: run the ORIGINAL ModelDb.Init instead.
         //
