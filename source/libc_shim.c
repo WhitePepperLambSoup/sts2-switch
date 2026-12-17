@@ -23,6 +23,7 @@
 #include "libc_shim.h"
 #include "util.h"
 #include "pack_io.h"
+#include "net_shim.h"
 #include "perf.h"
 
 // fortify (_chk): ignore the object-size argument
@@ -1233,6 +1234,13 @@ static int pipe_close(int fd) {
 // File.Copy therefore produced an EMPTY file and reported success. The same 0
 // told the terminal code it had read a termios structure nobody had filled in.
 int ioctl_fake(int fd, int request, ...) {
+  if (net_is_socket(fd)) {
+    va_list ap;
+    va_start(ap, request);
+    void *arg = va_arg(ap, void *);
+    va_end(ap);
+    return net_ioctl(fd, (unsigned)request, arg);
+  }
   static int logged;
   if (logged < 8) {
     logged++;
@@ -1253,6 +1261,7 @@ int fcntl_fake(int fd, int cmd, ...) {
   va_start(ap, cmd);
   void *arg = va_arg(ap, void *);
   va_end(ap);
+  if (net_is_socket(fd)) return net_fcntl(fd, cmd, (long)arg);
   switch (cmd) {
     case 0:      // F_DUPFD
     case 1030:   // F_DUPFD_CLOEXEC
@@ -1349,6 +1358,7 @@ int close_fake(int fd) {
   if (fd == URANDOM_FD) return 0;
   if (fd >= 0 && fd <= 2) return 0;  // shared with every "dup", see fcntl_fake
   if (sts2_is_pipe_fd(fd)) return pipe_close(fd);
+  if (net_is_socket(fd)) return net_close(fd);
   ObbFd *o = obb_find(fd);
   if (o) { mutexLock(&s_obb_table_lock); o->fd = -1; mutexUnlock(&s_obb_table_lock); }
   return close(fd);

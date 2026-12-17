@@ -37,6 +37,7 @@
 #include "egl_shim.h"       // sts2_describe_dl_handle, for the trampoline
 #include "gpu_arena.h"
 #include "astc_bake.h"
+#include "net_shim.h"
 #include "vk_validate.h"
 #include "clocks.h"
 #include "perf.h"
@@ -1525,7 +1526,7 @@ int sts2_load_dotnet_module(void) {
   {
     static const uintptr_t kRaiseFailFastVaddrs[] = {
       0xb79f0c,   // StS2.so from the Android launcher build (sha1 76bfb42d...)
-      0x3dc4280,  // libsts2.so built from Steam v0.115.0 (tools/armhost/so_addrs.sh)
+      0x3e1e7bc,  // libsts2.so built from Steam v0.115.0 (tools/armhost/so_addrs.sh)
     };
     int hooked = 0;
     for (size_t i = 0; i < sizeof(kRaiseFailFastVaddrs) / sizeof(*kRaiseFailFastVaddrs) && !hooked; i++) {
@@ -2011,6 +2012,8 @@ int main(void) {
     if (!config.gpu_particles)
       debugPrintf(">> GPU particle emission suppressed (gpu_particles 0); the\n"
                   ">> channel-loss mitigation. CPU particles unaffected.\n");
+
+    net_publish_api();
 
     // Finished glyphs for the engine, and the small fonts that go with them
     // (tools/make_glyphs.py). Without the files everything works as before, slower.

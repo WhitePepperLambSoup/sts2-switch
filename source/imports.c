@@ -51,6 +51,7 @@
 #include "aaudio_shim.h"
 #include "fmod_shim.h"
 #include "dotnet_imports.h"
+#include "net_shim.h"
 
 extern char **environ;   // newlib's; the "environ" import resolves to &environ
 
@@ -1533,7 +1534,8 @@ static int madvise_fake(void *addr, size_t len, int adv) {
 }
 
 // ---------------------------------------------------------------------------
-// networking: stubbed (no multiplayer / editor debugger on this port)
+// networking: UDP is in net_shim.c, for playing on the local network. What is left
+// here is what that does not need: TCP servers and looking up names.
 // ---------------------------------------------------------------------------
 
 static int   net_err3(long a, long b, long c) { (void)a;(void)b;(void)c; errno = ENOSYS; return -1; }
@@ -1545,18 +1547,7 @@ static int   net_err3(long a, long b, long c) { (void)a;(void)b;(void)c; errno =
 // left holding whatever was there. A caller that reads the result as ssize_t --
 // which every send/recv caller does -- therefore gets `garbage << 32 | -1`,
 // and `if (n < 0)` is FALSE unless the garbage happens to be all ones. The
-// error is then read as an enormous positive byte count.
-//
-// That is the exact shape of value this port has been chasing: a small
-// intended result in the low 32 bits with unrelated bytes above it. These four
-// are not proven to be the source -- networking may never be called here -- but
-// they are a real instance of the mechanism, found by checking every import's
-// return width against libc rather than by waiting for another crash.
-static ssize_t net_errsz(long a, long b, long c) {
-  (void)a; (void)b; (void)c;
-  errno = ENOSYS;
-  return -1;
-}
+// error is then read as an enormous positive byte count. net_shim.c has them.
 static void *net_null(void) { return NULL; }
 static int   net_0(void) { return 0; }
 static int   gethostname_fake(char *n, size_t l) { if (n && l) n[0] = 0; return -1; }
@@ -1908,7 +1899,7 @@ static const DynLibFunction dynlib_functions[] = {
   { "pathconf", (uintptr_t)&pathconf_fake },
   { "isatty", (uintptr_t)&isatty_fake },
   { "ioctl", (uintptr_t)&ioctl_fake },  // NOT ret0: "success" made File.Copy write empty files
-  { "poll", (uintptr_t)&ret0 },
+  { "poll", (uintptr_t)&net_poll },
   { "select", (uintptr_t)&proc_enosys },
   { "sendfile", (uintptr_t)&proc_enosys },
   { "dup2", (uintptr_t)&proc_enosys },
@@ -2028,19 +2019,19 @@ static const DynLibFunction dynlib_functions[] = {
   { "sched_getaffinity", (uintptr_t)&sched_getaffinity_fake },
   { "sched_setaffinity", (uintptr_t)&sched_setaffinity_fake },
 
-  // --- networking (stubbed) ---
-  { "socket", (uintptr_t)&proc_enosys },
-  { "bind", (uintptr_t)&net_err3 },
+  // --- networking: UDP is real (net_shim.c), the rest is not there ---
+  { "socket", (uintptr_t)&net_socket },
+  { "bind", (uintptr_t)&net_bind },
   { "listen", (uintptr_t)&net_err3 },
   { "accept", (uintptr_t)&net_err3 },
-  { "connect", (uintptr_t)&net_err3 },
-  { "send", (uintptr_t)&net_errsz },
-  { "sendto", (uintptr_t)&net_errsz },
-  { "recv", (uintptr_t)&net_errsz },
-  { "recvfrom", (uintptr_t)&net_errsz },
-  { "setsockopt", (uintptr_t)&net_err3 },
-  { "getsockopt", (uintptr_t)&net_err3 },
-  { "getsockname", (uintptr_t)&net_err3 },
+  { "connect", (uintptr_t)&net_connect },
+  { "send", (uintptr_t)&net_send },
+  { "sendto", (uintptr_t)&net_sendto },
+  { "recv", (uintptr_t)&net_recv },
+  { "recvfrom", (uintptr_t)&net_recvfrom },
+  { "setsockopt", (uintptr_t)&net_setsockopt },
+  { "getsockopt", (uintptr_t)&net_getsockopt },
+  { "getsockname", (uintptr_t)&net_getsockname },
   { "gethostname", (uintptr_t)&gethostname_fake },
   { "getaddrinfo", (uintptr_t)&getaddrinfo_fake },
   { "freeaddrinfo", (uintptr_t)&freeaddrinfo_fake },

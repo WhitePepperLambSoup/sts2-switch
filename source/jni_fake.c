@@ -787,9 +787,8 @@ static juint call_long(void *recv, FakeID *id, va_list va) {
 // The language the console is set to, in Android's spelling.
 //
 // This was a constant, en_US, so a first start was in English whatever the
-// console said. The game itself only understands a few of these without ICU
-// (zh_*, pt_*); the others fall back to English inside the game, as before. A
-// language chosen in the game's settings always wins over this one.
+// console said. patches/STS2Switch/LanguagePatches.cs finds the game's language
+// for it. One chosen in the game's settings always wins over this.
 static const char *device_locale(void) {
   static char loc[16];
   if (loc[0]) return loc;

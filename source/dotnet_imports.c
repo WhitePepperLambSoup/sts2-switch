@@ -171,8 +171,8 @@ void sts2_exit_now(int status) {
 
 // epoll. .NET's SocketAsyncEngine uses it on Linux. There are no sockets to
 // poll here, and returning -1/ENOSYS makes the engine fail construction rather
-// than spin on a broken descriptor. Only reached if the game opens a socket at
-// all, which on Switch it should not -- LAN multiplayer is not ported.
+// than spin on a broken descriptor. Only reached if C# opens a socket, and the game
+// does not: multiplayer uses the engine's (net_shim.c).
 int sts2_epoll_create1(int flags) { (void)flags; errno = ENOSYS; return -1; }
 int sts2_epoll_ctl(int e, int op, int fd, void *ev) {
   (void)e; (void)op; (void)fd; (void)ev; errno = ENOSYS; return -1;
