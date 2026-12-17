@@ -764,6 +764,67 @@ static u64 h_swkbdShow(void *cfg, char *out, u64 size) {
   (void)cfg; if (size >= 7) memcpy(out, "strike", 7); else if (size) out[0] = 0;
   return 0;
 }
+// ---- the network ----
+// The nxnet_ functions of source/net_shim.c on Linux sockets. What arrives here must
+// already be BSD's: the numbers are written out, so that a wrong translation in the
+// wrapper fails here as it would on the console. Two of these programs, or one and a
+// PC, can play against each other.
+typedef struct { u8 len, family; u16 port; u32 addr; u8 zero[8]; } BsdAddr;
+typedef struct { u16 family, port; u32 addr; u8 zero[8]; } LinuxAddr;
+static void *find(const char *name);
+static const char *s_player = "armhost"; static u32 s_net_ip, s_net_mask;
+#define NET_FD 512                         // apart from the files' numbers
+static int net_errno(s64 r) { if (r >= 0) return 0; int *(*e)(void) = find("__errno"); *e() = r == -11 ? 11 : r == -98 ? 112 : 5; return -1; }
+static LinuxAddr net_addr(const BsdAddr *a) {
+  if (a->len != 16 || a->family != 2) die("a socket address that is not BSD's");
+  LinuxAddr l = { 2, a->port, a->addr, {0} }; return l;
+}
+static void net_addr_back(const LinuxAddr *l, BsdAddr *a) { a->len = 16; a->family = (u8)l->family; a->port = l->port; a->addr = l->addr; }
+static int h_net_up(void) { say("[host] network up\n"); return 1; }
+static int h_net_socket(void) { const long r = SC(198, 2, 2, 0); return net_errno(r) ? -1 : (int)r + NET_FD; }
+static int h_net_close(int fd) { return net_errno(SC(57, fd - NET_FD)); }
+static int h_net_bind(int fd, const BsdAddr *a) { const LinuxAddr l = net_addr(a); return net_errno(SC(200, fd - NET_FD, &l, 16)); }
+static int h_net_connect(int fd, const BsdAddr *a) { const LinuxAddr l = net_addr(a); return net_errno(SC(203, fd - NET_FD, &l, 16)); }
+static int h_net_getsockname(int fd, BsdAddr *a) { LinuxAddr l; u32 n = 16; const s64 r = SC(204, fd - NET_FD, &l, &n); if (r >= 0) net_addr_back(&l, a); return net_errno(r); }
+static int net_flags(int f) { if (f & ~(2 | 0x80)) die("a socket flag that is not BSD's"); return (f & 2) | (f & 0x80 ? 0x40 : 0); }
+static s64 h_net_sendto(int fd, const void *p, u64 n, int flags, const BsdAddr *a) {
+  LinuxAddr l; if (a) l = net_addr(a);
+  const s64 r = SC(206, fd - NET_FD, p, n, net_flags(flags), a ? &l : 0, a ? 16 : 0); return net_errno(r) ? -1 : r;
+}
+static s64 h_net_recvfrom(int fd, void *p, u64 n, int flags, BsdAddr *a) {
+  LinuxAddr l; u32 len = 16; const s64 r = SC(207, fd - NET_FD, p, n, net_flags(flags), &l, &len);
+  if (r >= 0) net_addr_back(&l, a);
+  return net_errno(r) ? -1 : r;
+}
+static int net_option(int level, int name) {
+  if (level != 0xffff) die("a socket option level that is not BSD's");
+  switch (name) { case 4: return 2; case 0x20: return 6; case 0x1001: return 7; case 0x1002: return 8; case 0x1007: return 4; }
+  die("a socket option that is not BSD's"); return 0;
+}
+static int h_net_setsockopt(int fd, int level, int name, const void *v, u32 n) { return net_errno(SC(208, fd - NET_FD, 1, net_option(level, name), v, n)); }
+static int h_net_getsockopt(int fd, int level, int name, void *v, u32 *n) { return net_errno(SC(209, fd - NET_FD, 1, net_option(level, name), v, n)); }
+static int h_net_blocking(int fd, int blocking) { return net_errno(SC(25, fd - NET_FD, 4, blocking ? 2 : 2 | 0x800)); }
+static int h_net_pending(int fd, int *n) { return net_errno(SC(29, fd - NET_FD, 0x541B, n)); }
+typedef struct { int fd; short events, revents; } PollFd;
+static int h_net_poll(PollFd *p, u32 n, int timeout) {
+  struct lts t = { timeout / 1000, (s64)(timeout % 1000) * 1000000 };
+  for (u32 i = 0; i < n; i++) p[i].fd -= NET_FD;
+  const s64 r = SC(73, p, n, timeout < 0 ? 0 : &t, 0, 0);
+  for (u32 i = 0; i < n; i++) p[i].fd += NET_FD;
+  return net_errno(r) ? -1 : (int)r;
+}
+static int h_net_address(u32 *ip, u32 *mask) { *ip = s_net_ip; *mask = s_net_mask; return s_net_ip != 0; }
+static int h_net_player_name(char *out, u64 size) { u64 i = 0; for (; s_player[i] && i + 1 < size; i++) out[i] = s_player[i]; out[i] = 0; return 1; }
+static u64 h_net_device(void) { u64 v = 1469598103934665603ull; for (const char *p = s_player; *p; p++) v = (v ^ (u8)*p) * 1099511628211ull; return v >> 1; }
+// "172.17.0.2/16"
+static void net_parse(const char *s) {
+  u32 v = 0, part = 0, shift = 0, bits = 0;
+  for (; *s && *s != '/'; s++) if (*s == '.') { v |= part << shift; shift += 8; part = 0; } else part = part * 10 + (u32)(*s - '0');
+  s_net_ip = v | part << shift;
+  if (*s == '/') for (s++; *s; s++) bits = bits * 10 + (u32)(*s - '0');
+  s_net_mask = bits ? __builtin_bswap32(~0u << (32 - bits)) : 0x00ffffff;
+}
+
 static u64 h_padUpdate(u8 *pad) {   // PadState: buttons_cur at 16, buttons_old at 24
   *(u64 *)(pad + 24) = *(u64 *)(pad + 16);
   *(u64 *)(pad + 16) = s_pad_frames > 0 ? (s_pad_frames--, s_pad_buttons) : 0;
@@ -1046,6 +1107,11 @@ static const struct { const char *name; void *fn; } k_hooks[] = {
   { "appletGetServiceSession_SelfController", h_ret0 }, { "appletSetCpuBoostMode", h_ret0 }, { "errorApplicationShow", h_errorShow },
   { "padConfigureInput", h_ret0 }, { "padInitializeWithMask", h_ret0 }, { "padUpdate", h_padUpdate },
   { "swkbdShow", h_swkbdShow },
+  { "nxnet_up", h_net_up }, { "nxnet_socket", h_net_socket }, { "nxnet_close", h_net_close }, { "nxnet_bind", h_net_bind },
+  { "nxnet_connect", h_net_connect }, { "nxnet_getsockname", h_net_getsockname }, { "nxnet_sendto", h_net_sendto }, { "nxnet_recvfrom", h_net_recvfrom },
+  { "nxnet_setsockopt", h_net_setsockopt }, { "nxnet_getsockopt", h_net_getsockopt }, { "nxnet_blocking", h_net_blocking },
+  { "nxnet_pending", h_net_pending }, { "nxnet_poll", h_net_poll }, { "nxnet_address", h_net_address },
+  { "nxnet_player_name", h_net_player_name }, { "nxnet_device", h_net_device }, { "nxnet_stay_awake", h_ret0 },
   { "hidGetMouseStates", h_ret0 }, { "hidGetTouchScreenStates", h_touch }, { "hidInitializeMouse", h_ret0 }, { "hidInitializeTouchScreen", h_ret0 },
   { "fsdevGetDeviceFileSystem", h_fsdevGetDeviceFileSystem }, { "fsFsOpenFile", h_fsFsOpenFile }, { "fsFileGetSize", h_fsFileGetSize }, { "fsFileRead", h_fsFileRead },
   { "hidGetSixAxisSensorHandles", h_fail }, { "hidGetSixAxisSensorStates", h_ret0 }, { "hidStartSixAxisSensor", h_fail },
@@ -1104,6 +1170,8 @@ __attribute__((used)) static void host_main(long *sp) {
     else if (seq(argv[a], "--touch-file") && a + 1 < argc) s_touch_file = argv[++a];
     else if (seq(argv[a], "--profile") && a + 1 < argc) prof = argv[++a];
     else if (seq(argv[a], "--trace-fs")) s_trace_fs = 1;
+    else if (seq(argv[a], "--net") && a + 1 < argc) net_parse(argv[++a]);          // this console's address; none without it
+    else if (seq(argv[a], "--player") && a + 1 < argc) s_player = argv[++a];
     else if (seq(argv[a], "--gpu")) s_gpu = 1;
     else if (seq(argv[a], "--slow") && a + 1 < argc) { s_slow = 0; for (const char *q = argv[++a]; *q; q++) s_slow = s_slow * 10 + (u64)(*q - '0'); if (!s_slow) s_slow = 1; }
     else if (seq(argv[a], "--lang") && a + 1 < argc) s_lang = argv[++a];
@@ -1116,7 +1184,7 @@ __attribute__((used)) static void host_main(long *sp) {
     else if (seq(argv[a], "--break") && a + 1 < argc) broken = argv[++a];   // this wrapper function now returns -1
     else break;
   }
-  if (a >= argc) die("usage: armhost [--root dir] [--gpu] [--trace-fs] [--profile file] [--slow 1..100] [--lang zh-Hans] [--poke off=old:new] [--break function] sts2.elf [engine arguments]");
+  if (a >= argc) die("usage: armhost [--root dir] [--net ip/bits] [--player name] [--gpu] [--trace-fs] [--profile file] [--slow 1..100] [--lang zh-Hans] [--poke off=old:new] [--break function] sts2.elf [engine arguments]");
   const char *elf = argv[a++];
   s_extra = argv + a; s_nextra = argc - a;
 

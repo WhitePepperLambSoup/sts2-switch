@@ -52,7 +52,7 @@ printf '\nastc_bake 0\n%b' "${CONFIG:-}" >> "$APP/config.txt"
 # release build cannot enter it, but still contains it. To find the instruction
 # in another build: the "mov w14, #4" after the last call of NGame.LaunchMainMenu
 # in NGame__GameStartup_d__121__MoveNext; so_addrs.sh prints it.
-[ -n "${AUTOSLAY:-}" ] && OPTS+=(--poke "${AUTOSLAY_POKE:-0x4f3f098=0x5280008e:0x5280006e}")
+[ -n "${AUTOSLAY:-}" ] && OPTS+=(--poke "${AUTOSLAY_POKE:-0x4fa3c58=0x5280008e:0x5280006e}")
 
 HEADLESS=--headless
 [ -n "${GPU:-}" ] && { OPTS+=(--gpu); HEADLESS=; }
