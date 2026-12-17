@@ -1,13 +1,16 @@
 # Slay the Spire 2 — Nintendo Switch port (Godot + NativeAOT wrapper)
 
-> **This fork: Steam public-beta `v0.115.0`, touch controls, far fewer stalls.**
+> **This fork: Steam public-beta `v0.115.0`, multiplayer over Wi-Fi, touch controls, far fewer stalls.**
 > Plays on a Switch Lite with Atmosphère. 中文安装指南：**[docs/INSTALL_zh-CN.md](docs/INSTALL_zh-CN.md)**.
 >
 > - **You build it from your own copy of the game.** This repository has no game code, no
->   game data and no prebuilt binaries. `icon.jpg` is the game's cover art, © Mega Crit.
+>   game data and no prebuilt binaries. `icon.jpg` and the app's icon are the game's cover art, © Mega Crit.
 > - **No APK needed:** `scripts/build-native-from-source.ps1` builds Godot 4.5.1 for Android and
 >   fetches the official FMOD/Spine releases, then `scripts/build-windows-native.ps1 -NativeDir ...`
 >   assembles the SD folder. Build `sts2.nro` from this tree too.
+> - **Multiplayer on one Wi-Fi**, up to four players, without Steam: rooms are found by themselves.
+> - **Android too:** [`android/`](android/README.md) is the same game as an app for a phone or tablet,
+>   and plays together with the Switch.
 > - **Touch:** tap or drag cards, hold to read them, drag lists, a second finger cancels.
 > - **Loading and stalls:** precomputed Chinese glyphs, shader caches made on the PC, faster map
 >   generation and preloading. `boot_stats.txt` names the cause of every stall over 100 ms.

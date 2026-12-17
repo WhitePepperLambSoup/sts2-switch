@@ -271,6 +271,33 @@ The self-built set is what runs on the console; the APK route remains available.
     frames have ended with it; a tap asks a second time when the finger goes up, so
     requests are ignored for 30 frames after a result.
 
+15. **Multiplayer on the local network** (`LanPatches.cs`, `source/net_shim.c`). The
+    game has it: without Steam, hosting opens an ENet server on UDP 33771. The joining
+    side was never finished, and the wrapper refused every socket.
+    - `net_shim.c` gives the engine IPv4 UDP over the console's sockets and translates
+      between bionic's and BSD's numbers. The service starts with the first socket, so a
+      game played alone does not pay for it.
+    - `LanPatches.cs` finds games (UDP 33772: a broadcast, and the same question to every
+      address of the /24, because many routers drop broadcasts), gives every device a
+      player number that it keeps in `save/lan.cfg`, and brings the names along.
+    - Both sides must be the same game: the version and the hash over all model ids are
+      compared, and the room list says so before the join would fail. The version comes
+      from `release_info.json` of the Steam folder, compiled into `libsts2.so`.
+    - The rest is the game's own code. A run in progress cannot be joined; after a lost
+      connection the host saves, quits and loads, and everybody joins again.
+
+16. **Android** (`android/`, `AndroidPatches.cs`, `OnAndroid.cs`). One `libsts2.so` for
+    both; what is only there for the console asks `OnAndroid.Yes`. The model hash is the
+    same on both, which is what lets them play together.
+
+17. **The first start on a phone or console that speaks Chinese** (`LanguagePatches.cs`).
+    The game made a .NET culture out of the system's locale. Android says
+    `zh_CN_#Hans`, which is none, and without ICU there are no others either. The
+    locale's own letters are enough.
+
+18. **The early access notice came back at every start**, because the game saves that it
+    was seen only together with the next setting that changes (`SavePatches.cs`).
+
 ### The glyph files
 
 `sts2.glyphs` holds every character of the Chinese and English text, computed
@@ -295,6 +322,8 @@ file the game uses its own fonts.
 The driver's cache (`save/cache/mesa`) and Godot's (`save/shader_cache`) come out
 byte-identical on the PC, so they can be made there and shipped:
 `GPU=1 AUTOSLAY=1` runs fill them, `tools/armhost/merge_caches.py` joins several.
+Godot's are the same on a phone, so the `.apk` brings them along. The command `shaders`
+of `probe.gd` makes the rest of them by loading every scene of the game once.
 They are valid for one build of `sts2.nro`: a new Mesa build has another folder name
 under `mesa_shader_cache_sf`.
 
@@ -325,6 +354,14 @@ docker exec sts2-build bash /src/tools/armhost/run.sh 600
   what is on the screen, so a menu or a fight can be played by hand.
 - **`so_addrs.sh`** prints the two addresses that change with every `libsts2.so`
   (`kRaiseFailFastVaddrs` in `source/main.c`, `AUTOSLAY_POKE` in `run.sh`).
+- **`--net 172.17.0.3/16 --player Anna`** puts the game on the container's network. Two
+  containers play against each other, or one with `-p 33771-33772:33771-33772/udp` against
+  the Android emulator on the same PC, where it is `10.0.2.2`. `probe.gd` can `click` by
+  name and has a `bot` for runs with several players, which `AUTOSLAY` does not know.
+  Afterwards the run histories in the two save folders must tell the same story.
+- **"Initializing already initialized RID"** while loading without `GPU=1` comes from
+  Godot's renderer for `--headless`, which does not expect several threads. Nothing is
+  lost by it, and it does not happen with a real driver.
 - **It reports** CPU exceptions, and files opened for writing while already open,
   which the console refuses.
 - **It cannot cover** what the GPU draws and how fast, real sound, memory limits of
