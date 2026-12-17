@@ -170,7 +170,13 @@ Say "Weaving STS2Switch patches"
 python (Join-Path $Repo "tools\stamp_patchset.py") $Repo
 if ($LASTEXITCODE -ne 0) { throw "stamp_patchset.py failed with exit code $LASTEXITCODE" }
 
-dotnet build (Join-Path $Repo "patches\STS2Switch\STS2Switch.csproj") -c Release -p:GameAssemblyDir="$RawDir" --nologo
+# Multiplayer compares versions, and only the PC game's folder says which one this is.
+$ReleaseInfo = Join-Path $SteamDir "release_info.json"
+if (-not (Test-Path $ReleaseInfo)) { throw "release_info.json not found in $SteamDir" }
+$GameVersion = (Get-Content $ReleaseInfo -Raw | ConvertFrom-Json).version
+if ($GameVersion -notmatch '^v?\d+\.\d+\.\d+') { throw "Unexpected version '$GameVersion' in $ReleaseInfo" }
+Ok "Game version $GameVersion"
+dotnet build (Join-Path $Repo "patches\STS2Switch\STS2Switch.csproj") -c Release -p:GameAssemblyDir="$RawDir" -p:GameVersion="$GameVersion" --nologo
 if ($LASTEXITCODE -ne 0) { throw "STS2Switch.csproj build failed with exit code $LASTEXITCODE" }
 $PatchDll = (Get-ChildItem (Join-Path $Repo "patches\STS2Switch\bin\Release") -Recurse -Filter "STS2Switch.dll" | Select-Object -First 1).FullName
 if (-not $PatchDll) { throw "STS2Switch.dll was not produced" }

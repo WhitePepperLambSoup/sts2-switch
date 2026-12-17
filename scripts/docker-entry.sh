@@ -97,8 +97,11 @@ WORK=/tmp/work
 rm -rf "$WORK"; mkdir -p "$WORK/raw"
 cp "$IN"/*.dll "$WORK/raw/"
 
+# Multiplayer compares versions; release_info.json next to the PC game has this one.
+GAME_VERSION=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "${IN:-/in}/release_info.json" 2>/dev/null || true)
+[ -n "$GAME_VERSION" ] || echo "   no release_info.json in /in: no multiplayer with this build"
 dotnet build "$ROOT/patches/STS2Switch/STS2Switch.csproj" -c Release \
-  -p:GameAssemblyDir="$WORK/raw" --nologo
+  -p:GameAssemblyDir="$WORK/raw" -p:GameVersion="$GAME_VERSION" --nologo
 
 PATCH_DLL="$(find "$ROOT/patches/STS2Switch/bin/Release" -name STS2Switch.dll | head -1)"
 [ -n "$PATCH_DLL" ] || die "STS2Switch.dll was not produced"

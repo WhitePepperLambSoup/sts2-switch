@@ -206,6 +206,7 @@ public static class PerformancePatches
     [SwitchPrefix("MegaCrit.Sts2.Core.Nodes.NGame", "ApplySyncSetting")]
     public static bool SingleSyncViaNWindow()
     {
+        if (OnAndroid.Yes) return true;
 #if HAVE_GODOTSHARP
         try
         {
@@ -235,6 +236,7 @@ public static class PerformancePatches
 
     private static void ApplySwitchRuntimeTuning(string reason)
     {
+        if (OnAndroid.Yes) return;
 #if HAVE_GODOTSHARP
         try
         {

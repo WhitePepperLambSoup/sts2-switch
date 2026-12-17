@@ -63,7 +63,7 @@ public static class ControllerPatches
 
     private static void EnsureSwitchInputMap()
     {
-        if (s_inputMapPatched)
+        if (s_inputMapPatched || OnAndroid.Yes)
             return;
 
         try
@@ -112,6 +112,7 @@ public static class ControllerPatches
                   "FaceButtonSouthGlyph", Kind = MemberKind.PropertyGetter, Optional = true)]
     public static bool SwitchSouthGlyphIsA(ref string __result)
     {
+        if (OnAndroid.Yes) return true;
         __result = "res://images/atlases/controller_atlas.sprites/switch/a.tres";
         return false;
     }
@@ -120,6 +121,7 @@ public static class ControllerPatches
                   "FaceButtonEastGlyph", Kind = MemberKind.PropertyGetter, Optional = true)]
     public static bool SwitchEastGlyphIsB(ref string __result)
     {
+        if (OnAndroid.Yes) return true;
         __result = "res://images/atlases/controller_atlas.sprites/switch/b.tres";
         return false;
     }

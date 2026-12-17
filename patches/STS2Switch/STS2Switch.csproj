@@ -8,6 +8,7 @@
     <TargetFramework>net9.0</TargetFramework>
     <Nullable>enable</Nullable>
     <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RootNamespace>STS2Switch</RootNamespace>
     <AssemblyName>STS2Switch</AssemblyName>
     <GameAssemblyDir Condition="'$(GameAssemblyDir)' == ''">$(MSBuildThisFileDirectory)../../aot/assemblies-raw</GameAssemblyDir>
@@ -30,6 +31,12 @@
     <Reference Include="$(GameAssemblyDir)/GodotSharp.dll" Condition="Exists('$(GameAssemblyDir)/GodotSharp.dll')">
       <Private>false</Private>
     </Reference>
+  </ItemGroup>
+
+  <!-- The version of the game these assemblies come from, "v0.115.0", for LanPatches.cs.
+       scripts/ read it from release_info.json next to the PC game. -->
+  <ItemGroup Condition="'$(GameVersion)' != ''">
+    <AssemblyMetadata Include="GameVersion" Value="$(GameVersion)" />
   </ItemGroup>
 
   <!-- Tells SwitchLog.cs whether the Godot fallback is usable. Without this a

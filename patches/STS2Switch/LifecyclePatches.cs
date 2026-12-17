@@ -37,7 +37,7 @@ public static class LifecyclePatches
 
     private static void TrySetBackground(int background)
     {
-        if (_nativeBackgroundMissing)
+        if (_nativeBackgroundMissing || OnAndroid.Yes)
             return;
         try
         {
@@ -55,6 +55,7 @@ public static class LifecyclePatches
     [SwitchPrefix("MegaCrit.Sts2.Core.Nodes.NGame", "Quit")]
     public static bool OnQuit()
     {
+        if (OnAndroid.Yes) return true;
         SwitchLog.Info("NGame.Quit -> wrapper shutdown");
         try
         {

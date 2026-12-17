@@ -89,4 +89,17 @@ public static class SavePatches
     {
         SwitchLog.Info("SaveManager.InitSettingsData complete");
     }
+
+#if HAVE_GODOTSHARP
+    // "What is early access?" came back at every start: the game writes settings.save
+    // when it quits or when the settings screen closes, but here it is mostly closed
+    // from the HOME menu, or swiped away on a phone, and never gets to quit.
+    [SwitchPostfix("MegaCrit.Sts2.Core.Nodes.Screens.MainMenu.NEarlyAccessDisclaimer", "CloseScreen",
+                   Optional = true)]
+    public static void KeepDisclaimerSeen()
+    {
+        try { Reflect.Call(Reflect.Static("MegaCrit.Sts2.Core.Saves.SaveManager", "Instance")!, "SaveSettings"); }
+        catch (System.Exception ex) { SwitchLog.Error("could not save the settings: " + ex.Message); }
+    }
+#endif
 }
