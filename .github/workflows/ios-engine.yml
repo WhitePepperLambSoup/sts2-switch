@@ -1,0 +1,55 @@
+name: ios-engine
+# The engine library of the iOS app (ios/README.md): stock Godot 4.5.1 with the edits of
+# tools/apply_engine_patches.py, built by ios/build-engine.sh. Nothing of the game is in
+# it. It is published as a release named by ios/engine-tag.sh, so that the app's build,
+# which happens where the owner's game files are, can download it. A release that is
+# already there is not built again.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["tools/apply_engine_patches.py", "ios/build-engine.sh", "ios/engine-tag.sh", ".github/workflows/ios-engine.yml"]
+permissions:
+  contents: write
+concurrency:
+  group: ios-engine
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+jobs:
+  engine:
+    runs-on: xcode-27                                         # the same Xcode as the app's build
+    timeout-minutes: 240
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Which release
+        run: |
+          tag=$(bash ios/engine-tag.sh)
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          if gh release view "$tag" > /dev/null 2>&1; then echo "HAVE=1" >> "$GITHUB_ENV"; echo "$tag is already there"; else echo "building $tag"; fi
+      - name: SCons
+        if: env.HAVE != '1'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/py"
+          "$RUNNER_TEMP/py/bin/pip" install --quiet "scons>=4.4,<5"
+          echo "SCONS=$RUNNER_TEMP/py/bin/scons" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+      - name: Build
+        if: env.HAVE != '1'
+        run: bash ios/build-engine.sh
+      - name: Publish
+        if: env.HAVE != '1'
+        run: |
+          gzip -6 -c build/libgodot.ios.template_release.arm64.a > build/libgodot.ios.template_release.arm64.a.gz
+          shasum -a 256 build/libgodot.ios.template_release.arm64.a.gz | tee build/SHA256.txt
+          {
+            echo "The engine library of the iOS app: Godot $(grep -m1 '^GODOT_TAG=' ios/build-engine.sh | cut -d= -f2) with tools/apply_engine_patches.py, built by ios/build-engine.sh from ${GITHUB_SHA}."
+            echo "Xcode: $(xcodebuild -version | head -1), iOS SDK $(xcrun --sdk iphoneos --show-sdk-version)."
+            echo "Nothing of the game is in it. Godot is under the MIT license (https://godotengine.org/license)."
+          } > build/notes.md
+          gh release create "$TAG" build/libgodot.ios.template_release.arm64.a.gz build/SHA256.txt \
+            --target "$GITHUB_SHA" --title "$TAG" --notes-file build/notes.md

@@ -11,6 +11,11 @@
 #   find TEXT        nodes whose name contains TEXT
 #   click TEXT       press the first control "ls TEXT" would print, with the mouse
 #   type TEXT        type into the text field that has the focus
+#   tap TEXT         touch the first control "ls TEXT" would print with a finger, as the
+#                    screen of a phone or a tablet does (for IosTouch.cs: STS2_TOUCH_MOUSE=1)
+#   hold TEXT        the same, half a second long
+#   tap2 TEXT        a finger, then a second one beside it: a right click
+#   watch on|off     print the mouse events the game gets
 #   bot on|off       play on its own, with the mouse: events, map, fights, rewards.
 #                    The game's own --autoslay only knows runs for one player
 #   shaders          load every scene and material of the game once, which compiles all
@@ -21,14 +26,19 @@ extends SceneTree
 
 func _initialize() -> void:
 	change_scene_to_file(ProjectSettings.get_setting("application/run/main_scene"))
+	root.window_input.connect(seen)
 	print("[probe] ready")
 
-# Mouse events still to send, one a frame: the game hovers before it clicks.
+# Events still to send, one a frame (null: a frame without one): the game hovers before
+# it clicks.
 var events: Array[InputEvent] = []
+var watching := false
 
 func _process(_delta: float) -> bool:
 	if not events.is_empty():
-		Input.parse_input_event(events.pop_front())
+		var e: InputEvent = events.pop_front()
+		if e:
+			Input.parse_input_event(e)
 		return false
 	if FileAccess.file_exists(here("cmd.txt")):
 		var lines := FileAccess.get_file_as_string(here("cmd.txt")).split("\n", false)
@@ -75,6 +85,27 @@ func run(line: String) -> void:
 					k.unicode = c.unicode_at(0)
 					k.pressed = down
 					events.append(k)
+		"tap", "hold", "tap2":
+			var c := first(root, line.substr(a[0].length() + 1))
+			if c == null:
+				print("[probe] nothing to touch: ", line)
+				return
+			var at := where(c).get_center()
+			print("[probe] ", a[0], " ", panel(at), " ", c.get_path())
+			touch(0, at, true)
+			if a[0] == "tap2":
+				events.append(null)
+				events.append(null)
+				touch(1, at + Vector2(80, 0), true)
+				events.append(null)
+				events.append(null)
+				touch(1, at + Vector2(80, 0), false)
+			else:
+				for i in (30 if a[0] == "hold" else 2):
+					events.append(null)
+			touch(0, at, false)
+		"watch":
+			watching = a[1] == "on"
 		"bot":
 			bot = a[1] == "on"
 		"shaders":
@@ -136,6 +167,23 @@ func press(at: Vector2) -> void:
 		b.button_mask = MOUSE_BUTTON_MASK_LEFT if down else 0
 		b.pressed = down
 		events.append(b)
+
+func touch(finger: int, at: Vector2, down: bool) -> void:
+	var t := InputEventScreenTouch.new()
+	t.index = finger
+	t.position = at
+	t.pressed = down
+	events.append(t)
+
+func seen(e: InputEvent) -> void:
+	if not watching:
+		return
+	if e is InputEventMouseButton:
+		print("[probe] mouse button %d %s at %s, buttons %d" % [e.button_index, "down" if e.pressed else "up", panel(e.position), e.button_mask])
+	elif e is InputEventMouseMotion:
+		print("[probe] mouse motion to %s, buttons %d" % [panel(e.position), e.button_mask])
+	elif e is InputEventScreenTouch:
+		print("[probe] finger %d %s at %s" % [e.index, "down" if e.pressed else "up", panel(e.position)])
 
 func describe(c: Control) -> String:
 	var r := where(c)

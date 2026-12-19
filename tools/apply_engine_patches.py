@@ -73,6 +73,17 @@ renderer_canvas_render_rd.cpp -- do not free what is already gone.
   changes or goes away. If a texture in such a set was deleted first, the set went
   with it, and the second free is an error message ("Attempted to free invalid ID"),
   several after every fight.
+
+main_utilities.mm, app_delegate_service.mm -- the iOS app (ios/Shell.mm) has a say.
+
+  The app adds its own command line (sts2_ios_arguments): the game data and the log
+  in the app's Documents folder, the renderer, and the environment the game code reads.
+  Before the engine starts, the app may first ask for the game data (sts2_ios_hold):
+  the engine then starts when it is there, and the lifecycle calls that come before
+  that leave the engine alone. Apps built with the iOS 27 SDK start only with the
+  scene lifecycle, which Godot 4.5 does not have: GDTSts2Scene gets the window
+  that the app delegate used to make and passes the scene's activity on to it.
+  Without a scene manifest in the Info.plist everything is as before.
 """
 import sys
 from pathlib import Path
@@ -168,7 +179,161 @@ Sts2nxGlyphs &sts2nx_glyphs() {
 } // namespace
 '''
 
+IOS_ARGS = "drivers/apple_embedded/main_utilities.mm"
+IOS_APP = "drivers/apple_embedded/app_delegate_service.mm"
+
+IOS_SCENE = r'''
+// sts2_nx: see tools/apply_engine_patches.py. The one scene gets the window and tells
+// the app delegate what happens to it.
+@interface GDTSts2Scene : UIResponder <UIWindowSceneDelegate>
+@property(strong, nonatomic) UIWindow *window;
+@end
+
+@implementation GDTSts2Scene
+
+- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)connectionOptions {
+	if (![scene isKindOfClass:[UIWindowScene class]] || sts2nx_service == nil || sts2nx_service.window != nil) {
+		return;
+	}
+	self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
+	sts2nx_service.window = self.window;
+	[sts2nx_service sts2nxOpen];
+}
+
+- (void)sceneWillResignActive:(UIScene *)scene {
+	[sts2nx_service applicationWillResignActive:[UIApplication sharedApplication]];
+}
+
+- (void)sceneDidBecomeActive:(UIScene *)scene {
+	[sts2nx_service applicationDidBecomeActive:[UIApplication sharedApplication]];
+}
+
+- (void)sceneDidEnterBackground:(UIScene *)scene {
+	[sts2nx_service applicationDidEnterBackground:[UIApplication sharedApplication]];
+}
+
+- (void)sceneWillEnterForeground:(UIScene *)scene {
+	[sts2nx_service applicationWillEnterForeground:[UIApplication sharedApplication]];
+}
+
+@end
+'''
+
 EDITS = [
+    (
+        IOS_ARGS,
+        "int process_args(int p_argc, char **p_args, char **r_args) {\n",
+        "// sts2_nx: from the app (ios/Shell.mm); see tools/apply_engine_patches.py.\n"
+        "extern \"C\" int sts2_ios_arguments(int p_argc, char **r_args, int p_room);\n\n"
+        "int process_args(int p_argc, char **p_args, char **r_args) {\n",
+    ),
+    (
+        IOS_ARGS,
+        "\tp_argc = add_cmdline(p_argc, r_args);\n\treturn p_argc;\n",
+        "\tp_argc = add_cmdline(p_argc, r_args);\n"
+        "\tp_argc = sts2_ios_arguments(p_argc, r_args, 63); // fargv[64] in apple_embedded_main()\n"
+        "\tr_args[p_argc] = nullptr;\n"
+        "\treturn p_argc;\n",
+    ),
+    (
+        IOS_APP,
+        "extern void apple_embedded_finish();\n",
+        "extern void apple_embedded_finish();\n\n"
+        "// sts2_nx: see tools/apply_engine_patches.py. The app (ios/Shell.mm) shows its own\n"
+        "// page and returns true when it wants something first; it calls p_start once it has it.\n"
+        "extern \"C\" bool sts2_ios_hold(UIWindow *p_window, void (^p_start)(void));\n"
+        "static bool sts2nx_started = false;\n"
+        "static GDTAppDelegateService *sts2nx_service = nil;\n\n"
+        "@interface GDTAppDelegateService ()\n"
+        "- (void)sts2nxOpen;\n"
+        "@end\n",
+    ),
+    (
+        IOS_APP,
+        "\t// DummyViewController(Splash/LoadingViewController) -> setup -> GodotViewController\n\n",
+        "\t// DummyViewController(Splash/LoadingViewController) -> setup -> GodotViewController\n\n"
+        "\tsts2nx_service = self;\n"
+        "\tif ([[NSBundle mainBundle] objectForInfoDictionaryKey:@\"UIApplicationSceneManifest\"]) {\n"
+        "\t\treturn YES; // sts2_nx: the window comes with the scene, see GDTSts2Scene\n"
+        "\t}\n\n",
+    ),
+    (
+        IOS_APP,
+        "#endif\n\n\tint err = apple_embedded_main(gargc, gargv);\n\n"
+        "\tif (err != 0) {\n"
+        "\t\t// bail, things did not go very well for us, should probably output a message on screen with our error code...\n"
+        "\t\texit(0);\n"
+        "\t\treturn NO;\n"
+        "\t}\n",
+        "#endif\n\n"
+        "\t[self sts2nxOpen];\n"
+        "\treturn YES;\n"
+        "}\n\n"
+        "- (void)sts2nxOpen {\n"
+        "\tif (sts2_ios_hold(self.window, ^{\n"
+        "\t\t\t[self sts2nxStart];\n"
+        "\t\t})) {\n"
+        "\t\treturn;\n"
+        "\t}\n"
+        "\t[self sts2nxStart];\n"
+        "}\n\n"
+        "- (void)sts2nxStart {\n"
+        "\tif (sts2nx_started) {\n"
+        "\t\treturn;\n"
+        "\t}\n"
+        "\tint err = apple_embedded_main(gargc, gargv);\n\n"
+        "\tif (err != 0) {\n"
+        "\t\t// bail, things did not go very well for us, should probably output a message on screen with our error code...\n"
+        "\t\texit(0);\n"
+        "\t\treturn;\n"
+        "\t}\n",
+    ),
+    (
+        IOS_APP,
+        "\t[[AVAudioSession sharedInstance] setCategory:category withOptions:options error:nil];\n\n\treturn YES;\n}\n",
+        "\t[[AVAudioSession sharedInstance] setCategory:category withOptions:options error:nil];\n\n"
+        "\tsts2nx_started = true;\n"
+        "\t// Started after the app became active: nothing else will say so.\n"
+        "\tif ([UIApplication sharedApplication].applicationState == UIApplicationStateActive) {\n"
+        "\t\tOS_AppleEmbedded::get_singleton()->on_focus_in();\n"
+        "\t}\n"
+        "}\n",
+    ),
+    (
+        IOS_APP,
+        "- (void)applicationDidReceiveMemoryWarning:(UIApplication *)application {\n\tif (OS::get_singleton()->get_main_loop()) {\n",
+        "- (void)applicationDidReceiveMemoryWarning:(UIApplication *)application {\n\tif (sts2nx_started && OS::get_singleton()->get_main_loop()) {\n",
+    ),
+    (
+        IOS_APP,
+        "- (void)applicationWillTerminate:(UIApplication *)application {\n\tapple_embedded_finish();\n}\n",
+        "- (void)applicationWillTerminate:(UIApplication *)application {\n\tif (sts2nx_started) {\n\t\tapple_embedded_finish();\n\t}\n}\n",
+    ),
+    (
+        IOS_APP,
+        "- (void)applicationWillResignActive:(UIApplication *)application {\n\tOS_AppleEmbedded::get_singleton()->on_focus_out();\n}\n",
+        "- (void)applicationWillResignActive:(UIApplication *)application {\n\tif (sts2nx_started) {\n\t\tOS_AppleEmbedded::get_singleton()->on_focus_out();\n\t}\n}\n",
+    ),
+    (
+        IOS_APP,
+        "- (void)applicationDidBecomeActive:(UIApplication *)application {\n\tOS_AppleEmbedded::get_singleton()->on_focus_in();\n}\n",
+        "- (void)applicationDidBecomeActive:(UIApplication *)application {\n\tif (sts2nx_started) {\n\t\tOS_AppleEmbedded::get_singleton()->on_focus_in();\n\t}\n}\n",
+    ),
+    (
+        IOS_APP,
+        "- (void)applicationDidEnterBackground:(UIApplication *)application {\n\tOS_AppleEmbedded::get_singleton()->on_enter_background();\n}\n",
+        "- (void)applicationDidEnterBackground:(UIApplication *)application {\n\tif (sts2nx_started) {\n\t\tOS_AppleEmbedded::get_singleton()->on_enter_background();\n\t}\n}\n",
+    ),
+    (
+        IOS_APP,
+        "- (void)applicationWillEnterForeground:(UIApplication *)application {\n\tOS_AppleEmbedded::get_singleton()->on_exit_background();\n}\n",
+        "- (void)applicationWillEnterForeground:(UIApplication *)application {\n\tif (sts2nx_started) {\n\t\tOS_AppleEmbedded::get_singleton()->on_exit_background();\n\t}\n}\n",
+    ),
+    (
+        IOS_APP,
+        "- (void)dealloc {\n\tself.window = nil;\n}\n\n@end\n",
+        "- (void)dealloc {\n\tself.window = nil;\n}\n\n@end\n" + IOS_SCENE,
+    ),
     (
         "platform/android/android_input_handler.cpp",
         "\t\tcase AMOTION_EVENT_ACTION_BUTTON_PRESS: {\n\t\t\t// Release any remaining touches or mouse event\n",

@@ -11,6 +11,9 @@
 > - **Multiplayer on one Wi-Fi**, up to four players, without Steam: rooms are found by themselves.
 > - **Android too:** [`android/`](android/README.md) is the same game as an app for a phone or tablet,
 >   and plays together with the Switch.
+> - **iPad and iPhone, without a Mac:** [`ios/`](ios/README.md) builds the engine on GitHub's macOS
+>   runners; the app itself is built in your own private repository and installed through TestFlight.
+>   Not tested on a device yet.
 > - **Touch:** tap or drag cards, hold to read them, drag lists, a second finger cancels.
 > - **Loading and stalls:** precomputed Chinese glyphs, shader caches made on the PC, faster map
 >   generation and preloading. `boot_stats.txt` names the cause of every stall over 100 ms.
