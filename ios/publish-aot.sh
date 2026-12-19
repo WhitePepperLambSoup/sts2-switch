@@ -11,19 +11,30 @@ proj=$1
 log=$2
 shift 2
 
-# .NET 9 links with -ld_classic when Xcode is 15 or later; newer Xcodes may not have it.
-extra=""
-if xcrun ld -ld_classic -v > /dev/null 2>&1; then
-	echo "the linker: ld_classic" >&2
-else
-	echo "the linker: the new one (no ld_classic in this Xcode)" >&2
-	extra="-p:UseLdClassicXCodeLinker=false"
+# .NET 9's NativeAOT needs Apple's classic linker for anything the size of the game: the
+# new one stops on its object file ("too many large addends", dotnet/runtime#119380, fixed
+# from .NET 10 on). .NET 9 asks for it with -ld_classic. Xcode 27 no longer has it and only
+# warns that the option is ignored, so this runs on a runner with an older Xcode (macos-15)
+# and picks one whose ld still takes the option.
+classic() { # DEVELOPER_DIR: does its ld have ld_classic?
+	local out
+	out=$(DEVELOPER_DIR="$1" xcrun ld -ld_classic -v 2>&1) || return 1
+	case "$out" in *"no longer supported"* | *"ignored"*) return 1 ;; esac
+}
+dev="${DEVELOPER_DIR:-$(xcode-select -p)}"
+if ! classic "$dev"; then
+	dev=""
+	for x in $(ls -d /Applications/Xcode*.app | sort -r); do
+		if classic "$x/Contents/Developer"; then dev="$x/Contents/Developer"; break; fi
+	done
+	[ -n "$dev" ] || { echo "::error::no Xcode here has ld_classic, which .NET 9's NativeAOT needs (run this on macos-15)" >&2; exit 1; }
 fi
+export DEVELOPER_DIR="$dev"
+echo "the linker: ld_classic of $dev ($(xcodebuild -version | head -1))" >&2
 
 status=0
-# shellcheck disable=SC2086 # $extra is one word or none
 dotnet publish "$proj" -c Release -r ios-arm64 --self-contained --nologo \
-	-p:AppleMinOSVersion=16.0 -p:CompressSymbols=false $extra "$@" > "$log" 2>&1 || status=$?
+	-p:AppleMinOSVersion=16.0 -p:CompressSymbols=false "$@" > "$log" 2>&1 || status=$?
 grep -E "error|warning NETSDK|Generating native code" "$log" | grep -v "Trim analysis" | head -60 >&2 || true
 if [ "$status" -ne 0 ]; then
 	tail -80 "$log" >&2

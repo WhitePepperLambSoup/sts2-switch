@@ -28,7 +28,7 @@ No Mac is needed: GitHub's macOS runners do the Apple part.
    | | |
    |---|---|
    | [`fetch.sh`](fetch.sh) | the engine release and the official FMOD and Spine releases, checked by SHA-256 |
-   | [`publish-aot.sh`](publish-aot.sh) | NativeAOT for `ios-arm64` of `aot/sts2.aot.csproj` with `-p:AotReferenceDir=refs`, as for the console |
+   | [`publish-aot.sh`](publish-aot.sh) | NativeAOT for `ios-arm64` of `aot/sts2.aot.csproj` with `-p:AotReferenceDir=refs`, as for the console; on `macos-15`, because .NET 9 needs the classic linker of Xcode 16, which Xcode 27 no longer has ([dotnet/runtime#119380](https://github.com/dotnet/runtime/issues/119380)) |
    | [`prepare.sh`](prepare.sh) | the frameworks, the icon and the Xcode project ([`project.yml`](project.yml), XcodeGen) |
    | [`archive.sh`](archive.sh) | the archive, without signing, and checks of what the engine and FMOD look for in it |
 

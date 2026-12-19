@@ -5,8 +5,9 @@ name: ios-engine
 # which happens where the owner's game files are, can download it. A release that is
 # already there is not built again.
 #
-# Then the job "app" builds the whole app with ios/stub in place of the game code, the
-# same way as the real build does, and throws it away: a mistake in ios/ shows up here.
+# Then the jobs "stub" and "app" build the whole app with ios/stub in place of the game
+# code, the same way as the real build does, and throw it away: a mistake in ios/ shows up
+# here.
 on:
   workflow_dispatch:
   push:
@@ -59,24 +60,52 @@ jobs:
           # once main has moved on during the build. The name says what was built.
           gh release create "$TAG" build/libgodot.ios.template_release.arm64.a.gz build/SHA256.txt \
             --target main --title "$TAG" --notes-file build/notes.md
-  app:
-    needs: engine
-    runs-on: xcode-27
-    timeout-minutes: 60
+  # As for the real game code: on macos-15, whose Xcode 16 still has the classic linker that
+  # .NET 9's NativeAOT needs (ios/publish-aot.sh).
+  stub:
+    runs-on: macos-15
+    timeout-minutes: 30
     env:
       DOTNET_CLI_TELEMETRY_OPTOUT: "1"
       DOTNET_NOLOGO: "1"
     steps:
       - uses: actions/checkout@v4
-      - name: Engine, FMOD and Spine
-        run: REPO="$GITHUB_REPOSITORY" bash ios/fetch.sh "$RUNNER_TEMP/dl"
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 9.0.317
       - name: A stand-in for the game code (NativeAOT for ios-arm64)
         run: |
-          mkdir -p build
-          echo "GAME=$(bash ios/publish-aot.sh ios/stub/stub.csproj build/aot.log | tail -1)" >> "$GITHUB_ENV"
+          mkdir -p build/game
+          lib=$(bash ios/publish-aot.sh ios/stub/stub.csproj build/aot.log | tail -1)
+          cp "$lib" build/game/sts2.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-stub-game
+          path: build/game/sts2.dylib
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ios-stub-logs
+          path: build/aot.log
+          if-no-files-found: ignore
+          retention-days: 14
+  app:
+    needs: [engine, stub]
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Engine, FMOD and Spine
+        run: REPO="$GITHUB_REPOSITORY" bash ios/fetch.sh "$RUNNER_TEMP/dl"
+      - uses: actions/download-artifact@v4
+        with:
+          name: ios-stub-game
+          path: build/game
+      - name: Which game code
+        run: |
+          ls -l build/game/sts2.dylib
+          echo "GAME=$PWD/build/game/sts2.dylib" >> "$GITHUB_ENV"
       - name: XcodeGen
         run: brew install --quiet xcodegen
       - name: Project
