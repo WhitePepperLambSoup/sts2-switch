@@ -54,8 +54,11 @@ jobs:
             echo "Xcode: $(xcodebuild -version | head -1), iOS SDK $(xcrun --sdk iphoneos --show-sdk-version)."
             echo "Nothing of the game is in it. Godot is under the MIT license (https://godotengine.org/license)."
           } > build/notes.md
+          # The tag goes on main as it is now, not on GITHUB_SHA: a workflow's token may not make
+          # a tag on a commit whose workflows differ from main's (HTTP 403), which is the case
+          # once main has moved on during the build. The name says what was built.
           gh release create "$TAG" build/libgodot.ios.template_release.arm64.a.gz build/SHA256.txt \
-            --target "$GITHUB_SHA" --title "$TAG" --notes-file build/notes.md
+            --target main --title "$TAG" --notes-file build/notes.md
   app:
     needs: engine
     runs-on: xcode-27

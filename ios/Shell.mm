@@ -1,6 +1,7 @@
 // Shell.mm -- the iOS app around the engine.
 //
-// The engine asks the app three things (tools/apply_engine_patches.py and FMOD):
+// The engine asks the app three things (tools/apply_engine_patches.py and FMOD), and
+// for the two functions that start Godot's iOS plugins, of which there are none:
 //
 //   sts2_ios_hold          before it starts: the game data, Documents/sts2.pck. Until
 //                          it is there, a page says how to put it there and waits.
@@ -30,6 +31,14 @@ static NSString *Docs(void) {
 static NSString *PackPath(void) {
 	return [Docs() stringByAppendingPathComponent:@"sts2.pck"];
 }
+
+// ---- the engine's plugins ---------------------------------------------------------
+
+// Godot's export writes these into the Xcode project to start its iOS plugins
+// (editor_export_platform_apple_embedded.cpp; platform/ios/api/api.cpp calls them). This
+// app has none. C++ names, as api.h declares them.
+void godot_apple_embedded_plugins_initialize() {}
+void godot_apple_embedded_plugins_deinitialize() {}
 
 // ---- FMOD -------------------------------------------------------------------------
 
