@@ -266,8 +266,9 @@ extern "C" int sts2_ios_arguments(int p_argc, char **r_args, int p_room) {
 	NSString *name = [UIDevice currentDevice].name;
 	setenv("STS2_PLAYER_NAME", name.length ? name.UTF8String : "iPad", 1);
 	NSString *vendor = [UIDevice currentDevice].identifierForVendor.UUIDString ?: @"";
+	NSString *seed = [@"sts2" stringByAppendingString:vendor]; // held: UTF8String points into it
 	uint64_t hash = 1469598103934665603ULL;
-	for (const char *c = [@"sts2" stringByAppendingString:vendor].UTF8String; *c; c++) {
+	for (const char *c = seed.UTF8String; *c; c++) {
 		hash = (hash ^ (uint64_t)(int64_t)(signed char)*c) * 1099511628211ULL;
 	}
 	char number[32];
