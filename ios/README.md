@@ -17,20 +17,28 @@ No Mac is needed: GitHub's macOS runners do the Apple part.
    [`build-engine.sh`](build-engine.sh) builds stock Godot 4.5.1 with
    [`tools/apply_engine_patches.py`](../tools/apply_engine_patches.py) for iOS (template_release,
    arm64, C#, Metal) and publishes the library as a release named by
-   [`engine-tag.sh`](engine-tag.sh). Nothing of the game is in it.
+   [`engine-tag.sh`](engine-tag.sh). Nothing of the game is in it. The same workflow then
+   builds the whole app with [`stub/`](stub) in place of the game code and throws it away,
+   so that a mistake in this folder shows up here, on GitHub's free runners for public
+   repositories.
 2. **The app**, in your private repository, which holds `refs/`: the 14 assemblies that
    `scripts/build-windows-native.ps1` leaves in `work/aot-build/refs` (the game's code with the
-   patches woven in), and a copy of the workflow below. It compiles them with NativeAOT
-   for `ios-arm64` (`aot/sts2.aot.csproj`, as for the console), downloads the engine release
-   and the official FMOD and Spine releases (checked by SHA-256), puts it all together with
-   [`prepare.sh`](prepare.sh) and [`project.yml`](project.yml) (XcodeGen), and uploads it to
-   App Store Connect with an App Store Connect API key, signed by the distribution
-   certificate Apple keeps for your team.
+   patches woven in), and a workflow that checks out this repository and runs, on a Mac:
 
-The workflow for step 2 is not in this repository, because it only makes sense next to the
-game's files; it is the same as any TestFlight upload with an API key: archive without
-signing, then `xcodebuild -exportArchive` with `method app-store-connect`,
-`destination upload`, `testFlightInternalTestingOnly` and `-allowProvisioningUpdates`.
+   | | |
+   |---|---|
+   | [`fetch.sh`](fetch.sh) | the engine release and the official FMOD and Spine releases, checked by SHA-256 |
+   | [`publish-aot.sh`](publish-aot.sh) | NativeAOT for `ios-arm64` of `aot/sts2.aot.csproj` with `-p:AotReferenceDir=refs`, as for the console |
+   | [`prepare.sh`](prepare.sh) | the frameworks, the icon and the Xcode project ([`project.yml`](project.yml), XcodeGen) |
+   | [`archive.sh`](archive.sh) | the archive, without signing, and checks of what the engine and FMOD look for in it |
+
+   and uploads it to App Store Connect with an App Store Connect API key, signed by the
+   distribution certificate Apple keeps for your team: `xcodebuild -exportArchive` with
+   `method app-store-connect`, `destination upload`, `testFlightInternalTestingOnly` and
+   `-allowProvisioningUpdates`.
+
+That workflow is not in this repository, because it only makes sense next to the game's
+files. macOS runners of a private repository cost ten times the minutes of Linux ones.
 
 ## The game data
 
@@ -52,6 +60,7 @@ Everything else of the player's is in the same folder (`Documents` of the app): 
 | `override.cfg` | engine settings, like `android/.../override.cfg`, copied beside the game data at every start |
 | `project.yml`, `prepare.sh` | the Xcode project, and the parts that are not in the repository |
 | `build-engine.sh`, `engine-tag.sh` | the engine library and the name of its release |
+| `stub/` | a library with the game code's entry point and nothing else, for the check |
 
 The engine edits for iOS (`main_utilities.mm`, `app_delegate_service.mm`) let the app add
 its arguments, wait for the game data before the engine starts, and give Godot 4.5 the

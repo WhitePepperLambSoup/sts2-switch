@@ -4,11 +4,14 @@ name: ios-engine
 # it. It is published as a release named by ios/engine-tag.sh, so that the app's build,
 # which happens where the owner's game files are, can download it. A release that is
 # already there is not built again.
+#
+# Then the job "app" builds the whole app with ios/stub in place of the game code, the
+# same way as the real build does, and throws it away: a mistake in ios/ shows up here.
 on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ["tools/apply_engine_patches.py", "ios/build-engine.sh", "ios/engine-tag.sh", ".github/workflows/ios-engine.yml"]
+    paths: ["tools/apply_engine_patches.py", "ios/**", "!ios/README.md", "icon.jpg", ".github/workflows/ios-engine.yml"]
 permissions:
   contents: write
 concurrency:
@@ -53,3 +56,36 @@ jobs:
           } > build/notes.md
           gh release create "$TAG" build/libgodot.ios.template_release.arm64.a.gz build/SHA256.txt \
             --target "$GITHUB_SHA" --title "$TAG" --notes-file build/notes.md
+  app:
+    needs: engine
+    runs-on: xcode-27
+    timeout-minutes: 60
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Engine, FMOD and Spine
+        run: REPO="$GITHUB_REPOSITORY" bash ios/fetch.sh "$RUNNER_TEMP/dl"
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 9.0.317
+      - name: A stand-in for the game code (NativeAOT for ios-arm64)
+        run: |
+          mkdir -p build
+          echo "GAME=$(bash ios/publish-aot.sh ios/stub/stub.csproj build/aot.log | tail -1)" >> "$GITHUB_ENV"
+      - name: XcodeGen
+        run: brew install --quiet xcodegen
+      - name: Project
+        run: ENGINE="$RUNNER_TEMP/dl/libgodot.ios.template_release.arm64.a" ADDONS="$RUNNER_TEMP/dl/addons" bash ios/prepare.sh
+      - name: Archive
+        run: bash ios/archive.sh build
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ios-app-check-logs
+          path: |
+            build/*.log
+            build/*.txt
+          if-no-files-found: ignore
+          retention-days: 14

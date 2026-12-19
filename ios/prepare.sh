@@ -26,7 +26,8 @@ cp "$ENGINE" build/engine/libgodot.ios.template_release.arm64.a
 # name that says where it is.
 plist() { # framework binary-name bundle-id
 	local fw=$1 bin=$2 id=$3 minos
-	minos=$(otool -l "$fw/$bin" | awk '/LC_BUILD_VERSION/ { f = 1 } f && $1 == "minos" { print $2; exit }')
+	# awk reads to the end: leaving early could kill otool with SIGPIPE, and pipefail stops the script.
+	minos=$(otool -l "$fw/$bin" | awk '/LC_BUILD_VERSION/ { f = 1 } f && $1 == "minos" && !m { m = $2 } END { print m }')
 	cat > "$fw/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -71,11 +72,15 @@ plist "$SPINE" libspine_godot.ios.template_release com.esotericsoftware.spine.sp
 
 for fw in build/Frameworks/*.framework; do
 	b="$fw/$(basename "$fw" .framework)"
+	xcrun bitcode_strip -r "$b" -o "$b.tmp" && mv "$b.tmp" "$b"     # the store refuses bitcode; usually there is none
 	echo "$b: $(otool -D "$b" | tail -1)"
 	lipo -info "$b"
 done
-nm -gU build/Frameworks/sts2.framework/sts2 | grep -q ' _godotsharp_game_main_init$' || { echo "the game code does not export godotsharp_game_main_init"; exit 1; }
-nm -gU build/Frameworks/libGodotFmod.ios.template_release.framework/libGodotFmod.ios.template_release | grep -q ' _fmod_library_init$' || { echo "no fmod_library_init in FMOD"; exit 1; }
+# Through files: grep -q stops reading early, and with pipefail that can fail the check falsely.
+nm -gU build/Frameworks/sts2.framework/sts2 > build/sts2.exports
+nm -gU build/Frameworks/libGodotFmod.ios.template_release.framework/libGodotFmod.ios.template_release > build/fmod.exports
+grep -q ' _godotsharp_game_main_init$' build/sts2.exports || { echo "the game code does not export godotsharp_game_main_init"; exit 1; }
+grep -q ' _fmod_library_init$' build/fmod.exports || { echo "no fmod_library_init in FMOD"; exit 1; }
 
 # One picture of 1024 points, through JPEG: the store refuses an icon that can be see-through.
 A=build/Assets.xcassets; S=$A/AppIcon.appiconset
